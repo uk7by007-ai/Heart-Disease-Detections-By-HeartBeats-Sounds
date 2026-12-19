@@ -21,3 +21,7 @@ seaborn
 # Utilities
 Pillow
 fpdf
+
+# for fixing the live audio 
+streamlit-webrtc
+av
