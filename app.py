@@ -22,6 +22,13 @@ import io
 import scipy.io.wavfile as wavfile
 from streamlit_webrtc import webrtc_streamer, WebRtcMode, RTCConfiguration, AudioProcessorBase
 
+try:
+    from streamlit_webrtc import webrtc_streamer, WebRtcMode, RTCConfiguration
+    import av
+    WEBRTC_AVAILABLE = True
+except Exception:
+    WEBRTC_AVAILABLE = False
+
 class LiveAudioProcessor(AudioProcessorBase):
     def __init__(self):
         self.lock = threading.Lock()
