@@ -15,12 +15,68 @@ import matplotlib
 matplotlib.use("Agg")
 
 # WebRTC for Live Recording
-try:
-    from streamlit_webrtc import webrtc_streamer, WebRtcMode, RTCConfiguration
-    import av
-    WEBRTC_AVAILABLE = True
-except ImportError:
-    WEBRTC_AVAILABLE = False
+import threading
+import av
+import numpy as np
+import io
+import scipy.io.wavfile as wavfile
+from streamlit_webrtc import webrtc_streamer, WebRtcMode, RTCConfiguration, AudioProcessorBase
+
+class LiveAudioProcessor(AudioProcessorBase):
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.frames = []
+        self.sample_rate = 16000
+
+    def recv_audio(self, frame: "av.AudioFrame") -> "av.AudioFrame":
+        pcm = frame.to_ndarray()
+        if pcm.ndim > 1:
+            pcm = np.mean(pcm, axis=0)
+        if np.issubdtype(pcm.dtype, np.integer):
+            pcm = pcm.astype(np.float32) / np.iinfo(pcm.dtype).max
+        else:
+            pcm = pcm.astype(np.float32)
+
+        with self.lock:
+            self.sample_rate = frame.sample_rate or self.sample_rate
+            self.frames.append(pcm.copy())
+        return frame
+
+    def export_wav_bytes(self):
+        with self.lock:
+            if not self.frames:
+                return None, self.sample_rate
+            audio = np.concatenate(self.frames, axis=0)
+            sr = self.sample_rate
+        buf = io.BytesIO()
+        wavfile.write(buf, sr, np.clip(audio * 32767, -32768, 32767).astype(np.int16))
+        buf.seek(0)
+        return buf.getvalue(), sr
+
+rtc_config = RTCConfiguration(
+    {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
+)
+
+ctx = webrtc_streamer(
+    key="live-heartbeat",
+    mode=WebRtcMode.SENDONLY,
+    rtc_configuration=rtc_config,
+    audio_processor_factory=LiveAudioProcessor,
+    media_stream_constraints={"audio": True, "video": False},
+)
+
+if ctx.audio_processor and st.button("✅ Use This Recording"):
+    wav_bytes, sr_live = ctx.audio_processor.export_wav_bytes()
+    if not wav_bytes:
+        st.warning("Audio record nahi hua. START dabayein, 5–10 sec ruken, phir STOP.")
+    else:
+        y_live, sr_loaded = load_audio_signal(wav_bytes)
+        if y_live is not None:
+            st.session_state["live_audio_data"] = (y_live, sr_loaded)
+
+if "live_audio_data" in st.session_state:
+    y_live, sr_live = st.session_state["live_audio_data"]
+    run_analysis_ui(y_live, sr_live, "live_recording.wav", "live", model)
 
 # FPDF for Report Generation
 try:
