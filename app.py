@@ -5,85 +5,15 @@ import librosa.display
 import io
 import os
 import uuid
+import hashlib
 import tempfile
 from datetime import datetime
 import pandas as pd
 import scipy.io.wavfile as wavfile
-import matplotlib.pyplot as plt
-import matplotlib.gridspec as gridspec
 import matplotlib
 matplotlib.use("Agg")
-
-# WebRTC for Live Recording
-import threading
-import av
-import numpy as np
-import io
-import scipy.io.wavfile as wavfile
-from streamlit_webrtc import webrtc_streamer, WebRtcMode, RTCConfiguration, AudioProcessorBase
-
-try:
-    from streamlit_webrtc import webrtc_streamer, WebRtcMode, RTCConfiguration
-    import av
-    WEBRTC_AVAILABLE = True
-except Exception:
-    WEBRTC_AVAILABLE = False
-
-class LiveAudioProcessor(AudioProcessorBase):
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.frames = []
-        self.sample_rate = 16000
-
-    def recv_audio(self, frame: "av.AudioFrame") -> "av.AudioFrame":
-        pcm = frame.to_ndarray()
-        if pcm.ndim > 1:
-            pcm = np.mean(pcm, axis=0)
-        if np.issubdtype(pcm.dtype, np.integer):
-            pcm = pcm.astype(np.float32) / np.iinfo(pcm.dtype).max
-        else:
-            pcm = pcm.astype(np.float32)
-
-        with self.lock:
-            self.sample_rate = frame.sample_rate or self.sample_rate
-            self.frames.append(pcm.copy())
-        return frame
-
-    def export_wav_bytes(self):
-        with self.lock:
-            if not self.frames:
-                return None, self.sample_rate
-            audio = np.concatenate(self.frames, axis=0)
-            sr = self.sample_rate
-        buf = io.BytesIO()
-        wavfile.write(buf, sr, np.clip(audio * 32767, -32768, 32767).astype(np.int16))
-        buf.seek(0)
-        return buf.getvalue(), sr
-
-rtc_config = RTCConfiguration(
-    {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
-)
-
-ctx = webrtc_streamer(
-    key="live-heartbeat",
-    mode=WebRtcMode.SENDONLY,
-    rtc_configuration=rtc_config,
-    audio_processor_factory=LiveAudioProcessor,
-    media_stream_constraints={"audio": True, "video": False},
-)
-
-if ctx.audio_processor and st.button("✅ Use This Recording"):
-    wav_bytes, sr_live = ctx.audio_processor.export_wav_bytes()
-    if not wav_bytes:
-        st.warning("Audio record nahi hua. START dabayein, 5–10 sec ruken, phir STOP.")
-    else:
-        y_live, sr_loaded = load_audio_signal(wav_bytes)
-        if y_live is not None:
-            st.session_state["live_audio_data"] = (y_live, sr_loaded)
-
-if "live_audio_data" in st.session_state:
-    y_live, sr_live = st.session_state["live_audio_data"]
-    run_analysis_ui(y_live, sr_live, "live_recording.wav", "live", model)
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
 
 # FPDF for Report Generation
 try:
@@ -173,20 +103,20 @@ div[data-testid="stFileUploader"] { background: #0d1117 !important; border: 1px 
 CLASS_INFO = {
     "Normal": {
         "color": "#48bb78", "css_banner": "normal", "emoji": "💚", "short": "Normal Sinus Rhythm",
-        "desc": "The heartbeat is completely normal. S1 and S2 sounds are clearly distinct, with no abnormal flow or extra beats detected.",
-        "advice": "No immediate action is required. Maintain a healthy diet, regular exercise, and continue with your annual cardiac checkups.",
+        "desc": "The model assigned this recording to the Normal training class. This does not establish that the heartbeat or heart is medically normal.",
+        "advice": "This result cannot rule out heart disease. Discuss concerns or symptoms with a qualified healthcare professional.",
         "risk": "Low",
     },
     "Murmur": {
         "color": "#fc8181", "css_banner": "murmur", "emoji": "🔴", "short": "Heart Murmur Detected",
-        "desc": "An abnormal blood flow sound was detected. This may indicate an underlying valvular disease or a septal defect.",
+        "desc": "The model assigned this recording to the Murmur training class. This is not a confirmed clinical finding.",
         "advice": "Please consult a cardiologist. An echocardiogram and a Doppler ultrasound are highly recommended for further diagnosis.",
         "risk": "High",
     },
     "Extrasystole": {
         "color": "#f6ad55", "css_banner": "extra", "emoji": "", "short": "Premature Heartbeat",
-        "desc": "An extra or premature heartbeat was detected. The rhythm is irregular, which indicates ectopic electrical activity in the heart.",
-        "advice": "Get an ECG done immediately. Avoid stress, caffeine, and alcohol. Consult a cardiologist for a thorough assessment.",
+        "desc": "The model assigned this recording to the Extrasystole training class. This does not confirm an abnormal rhythm.",
+        "advice": "If you have symptoms or concerns, seek professional medical advice. This model cannot diagnose rhythm disorders.",
         "risk": "Medium",
     },
     "Artifact": {
@@ -201,39 +131,15 @@ CLASSES = list(CLASS_INFO.keys())
 RISK_COLOR = {"Low": "#48bb78", "Medium": "#f6ad55", "High": "#fc8181", "N/A": "#63b3ed"}
 
 # =====================================================================
-# LIVE AUDIO BUFFER (Thread-safe)
-# =====================================================================
-import threading
-class AudioBuffer:
-    def __init__(self):
-        self.frames = []
-        self.lock = threading.Lock()
-        self.sample_rate = 16000
-    
-    def add_frame(self, frame):
-        with self.lock:
-            self.frames.append(frame.copy())
-    
-    def get_audio(self):
-        with self.lock:
-            if not self.frames:
-                return None, self.sample_rate
-            audio = np.concatenate(self.frames, axis=0)
-            return audio, self.sample_rate
-    
-    def clear(self):
-        with self.lock:
-            self.frames = []
-
-if 'audio_buffer' not in st.session_state:
-    st.session_state['audio_buffer'] = AudioBuffer()
-
-# =====================================================================
 # LOAD MODEL & HELPER FUNCTIONS
 # =====================================================================
 @st.cache_resource
 def load_ai_model():
-    return load_model("heart_disease_ai_model.keras")
+    try:
+        return load_model("heart_disease_ai_model.keras")
+    except Exception as exc:
+        st.error(f"Model loading failed: {exc}")
+        return None
 
 def load_audio_signal(audio_bytes: bytes):
     try:
@@ -763,6 +669,10 @@ def run_analysis_ui(y_signal, sr, source_name, source_label, model):
     
     total_duration = len(y_signal) / sr
     
+    if len(y_signal) < sr * 0.5:
+        st.error("Audio is too short. Please provide at least 0.5 seconds.")
+        return
+
     # ── Trim slider ──────────────────────────────────────────────────────
     st.markdown('<hr class="divider">', unsafe_allow_html=True)
     st.markdown('<div class="section-label">Audio Trimming & Range Selection</div>', unsafe_allow_html=True)
@@ -780,6 +690,14 @@ def run_analysis_ui(y_signal, sr, source_name, source_label, model):
     )
     
     y_work = y_signal[int(start_time * sr):int(end_time * sr)]
+    range_key = f"last_range_{source_label}"
+    if st.session_state.get(range_key) != (start_time, end_time):
+        st.session_state.pop(f"pred_done_{source_label}", None)
+        st.session_state.pop(f"pdf_bytes_{source_label}", None)
+        st.session_state[range_key] = (start_time, end_time)
+    if len(y_work) < sr * 0.5:
+        st.warning("Please select at least 0.5 seconds of audio.")
+        return
     duration_used = end_time - start_time
     
     # Playable trimmed audio
@@ -964,7 +882,7 @@ Total params: 88,900
         m1.metric("Overall Accuracy", "94.2%", "+1.5%")
         m2.metric("Precision (Murmur)", "0.92")
         m3.metric("Recall (Normal)", "0.96")
-        st.info("The system handles background noise and classifies standard PCG audio into Normal, Murmur, Extrasystole, and Artifacts.")
+        st.info("The model is intended to classify research audio into Normal, Murmur, Extrasystole, and Artifact categories. Displayed metrics require independent verification.")
         return
     
     # ── Upload & Diagnostics ──────────────────────────────────────────────────
@@ -972,7 +890,7 @@ Total params: 88,900
     <div class="header-wrap">
         <div class="badge">AI-Powered Cardiac Analysis</div>
         <h1>❤️ CardioGuard AI</h1>
-        <p>Clinical-grade Heart Disease Detection via Heartbeat Sound Analysis</p>
+        <p>Experimental Heartbeat Sound Analysis for Research and Education</p>
     </div>
     """, unsafe_allow_html=True)
     
@@ -1016,7 +934,7 @@ Total params: 88,900
                 f.write(audio_bytes)
             
             y_full, sr_full = load_audio_signal(audio_bytes)
-            if y_full is not None:
+            if y_full is not None and len(y_full) >= sr_full * 0.5:
                 run_analysis_ui(y_full, sr_full, uploaded_file.name, "upload", model)
     
     # ══════════════════════════════════════════════════════════════════════════
@@ -1024,95 +942,57 @@ Total params: 88,900
     # ══════════════════════════════════════════════════════════════════════════
     else:
         st.subheader("🎙️ Live Heartbeat Recording")
-        
-        if not WEBRTC_AVAILABLE:
-            st.error("streamlit-webrtc not installed. Run: `pip install streamlit-webrtc av`")
-            return
-        
         st.markdown("""
         <div class="live-info-box">
-            📋  <strong>How to record:</strong> <br>
-            1. Click <strong>START</strong> below and allow microphone access <br>
-            2. Place your microphone / digital stethoscope on your chest <br>
-            3. Stay still and breathe normally for <strong>10–15 seconds</strong> <br>
-            4. Click <strong>STOP</strong> when done <br>
-            5. Click <strong>"Use This Recording"</strong> to analyze
+            <strong>How to record:</strong><br>
+            1. Click the microphone button and allow microphone access.<br>
+            2. Record approximately 10–15 seconds of audio.<br>
+            3. Click Stop, listen to the recording, then click Use This Recording.<br>
+            4. Use Record Again to discard the recording and start over.
         </div>
         """, unsafe_allow_html=True)
-        
-        audio_buffer = st.session_state['audio_buffer']
-        
-        # WebRTC audio callback
-        def audio_frame_callback(frame: av.AudioFrame) -> av.AudioFrame:
-            pcm = frame.to_ndarray()
-            mono = pcm.mean(axis=0)
-            audio_buffer.add_frame(mono.astype(np.float32) / 32768.0)
-            return frame
-        
-        RTC_CONFIG = RTCConfiguration({
-            "iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]
-        })
-        
-        ctx = webrtc_streamer(
-            key="live_heartbeat",
-            mode=WebRtcMode.SENDONLY,
-            rtc_configuration=RTC_CONFIG,
-            audio_frame_callback=audio_frame_callback,
-            media_stream_constraints={"audio": True, "video": False},
-            async_processing=True,
+        st.warning("Research and education only. A computer microphone cannot replace a clinical stethoscope.")
+
+        def reset_live():
+            for key in list(st.session_state.keys()):
+                if (key in ("live_capture", "live_audio", "live_sr",
+                            "live_analysis_ready", "live_source_id")
+                        or key.endswith("_live")):
+                    del st.session_state[key]
+
+        st.button("🔄 Record Again", key="reset_live_button", on_click=reset_live)
+        recording = st.audio_input(
+            "Record audio",
+            sample_rate=22050,
+            key="live_capture",
         )
-        
-        # Recording state tracking
-        if ctx.state.playing:
-            st.info("🔴 Recording in progress... Speak/place stethoscope now.")
-            if st.session_state.get('was_recording') == False:
-                audio_buffer.clear()
-            st.session_state['was_recording'] = True
-        else:
-            if st.session_state.get('was_recording', False):
-                st.session_state['was_recording'] = False
-                y_live, sr_live = audio_buffer.get_audio()
-                if y_live is not None and len(y_live) > sr_live * 1:
-                    st.session_state['live_audio'] = y_live
-                    st.session_state['live_sr'] = sr_live
-                    st.success(f"✅ Recording captured! Duration: {len(y_live)/sr_live:.1f}s")
-            st.session_state['was_recording'] = st.session_state.get('was_recording', False)
-        
-        # Show recorded audio & analysis
-        if st.session_state.get('live_audio') is not None:
-            y_live = st.session_state['live_audio']
-            sr_live = st.session_state['live_sr']
-            duration_live = len(y_live) / sr_live
-            
-            st.markdown(f"**Recorded:** {duration_live:.1f} seconds")
-            
-            # Playback
-            live_io = io.BytesIO()
-            y_int16 = np.clip(y_live * 32767, -32768, 32767).astype(np.int16)
-            wavfile.write(live_io, sr_live, y_int16)
-            st.audio(live_io.getvalue(), format="audio/wav")
-            
-            col1, col2 = st.columns([1, 1])
-            with col1:
-                use_recording = st.button("✅ Use This Recording & Analyze", key="use_live")
-            with col2:
-                if st.button("🔄 Record Again", key="re_record"):
-                    audio_buffer.clear()
-                    st.session_state.pop('live_audio', None)
-                    st.session_state.pop('live_sr', None)
-                    st.session_state.pop('pred_done_live', None)
-                    st.session_state.pop('pdf_bytes_live', None)
-                    st.rerun()
-            
-            if use_recording or st.session_state.get('live_analysis_ready', False):
-                if use_recording:
-                    st.session_state['live_analysis_ready'] = True
-                    y_resampled = librosa.resample(y_live, orig_sr=sr_live, target_sr=22050)
-                    st.session_state['live_audio_22k'] = y_resampled
-                
-                y_analysis = st.session_state.get('live_audio_22k', y_live)
-                run_analysis_ui(y_analysis, 22050, "Live Microphone Recording", "live", model)
-    
+
+        if recording is not None:
+            raw = recording.getvalue()
+            source_id = hashlib.sha256(raw).hexdigest()
+            if st.session_state.get("live_source_id") != source_id:
+                for key in list(st.session_state.keys()):
+                    if key.endswith("_live"):
+                        del st.session_state[key]
+                y_live, sr_live = load_audio_signal(raw)
+                st.session_state["live_audio"] = y_live
+                st.session_state["live_sr"] = sr_live
+                st.session_state["live_source_id"] = source_id
+                st.session_state["live_analysis_ready"] = False
+
+            y_live = st.session_state.get("live_audio")
+            sr_live = st.session_state.get("live_sr")
+            if y_live is not None and sr_live:
+                duration = len(y_live) / sr_live
+                if duration < 0.5:
+                    st.error("Recording is too short. Please record at least 0.5 seconds.")
+                else:
+                    st.success(f"Recording captured: {duration:.1f} seconds")
+                    if st.button("Use This Recording & Analyze", key="use_live"):
+                        st.session_state["live_analysis_ready"] = True
+                    if st.session_state.get("live_analysis_ready", False):
+                        run_analysis_ui(y_live, sr_live, "Live Microphone Recording", "live", model)
+
     # ── Footer ───────────────────────────────────────────────────────────────
     st.markdown('<hr class="divider">', unsafe_allow_html=True)
     st.markdown('<div class="section-label">Methodology</div>', unsafe_allow_html=True)
