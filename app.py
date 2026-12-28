@@ -171,7 +171,6 @@ def extract_features_from_signal(y: np.ndarray, sr: int, n_mfcc: int = 40):
 # =====================================================================
 def plot_analysis(y: np.ndarray, sr: int, view_option: str, accent: str = "#e53e3e", save_img_path=None):
     if view_option == "Both (Recommended)":
-        # Wider figure for both plots
         fig = plt.figure(figsize=(14, 8), facecolor="#0d1117", dpi=120)
         gs = gridspec.GridSpec(2, 1, figure=fig, hspace=0.25)
         ax1 = fig.add_subplot(gs[0])
@@ -220,7 +219,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     def safe_txt(text):
         return str(text).encode('latin-1', 'ignore').decode('latin-1')
     
-    # ─ Color palette ──────────────────────────────────────────────────────────
     RISK_RGB = {
         "Low":    (34, 197, 94),
         "Medium": (234, 179, 8),
@@ -241,13 +239,10 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     now_str    = datetime.now().strftime('%d %B %Y   %H:%M')
     
     pdf = FPDF()
-    # Disable auto page break to force single page
     pdf.set_auto_page_break(auto=False)
     pdf.add_page()
     
-    # ═════════════════════════════════════════════════════════════════
-    # 1.  HEADER (compact - 25mm)
-    # ══════════════════════════════════════════════════════════════════
+    # 1. HEADER
     pdf.set_fill_color(*DARK)
     pdf.rect(0, 0, 210, 25, 'F')
     
@@ -295,11 +290,8 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     
     pdf.set_y(27)
     
-    # ══════════════════════════════════════════════════════════════════
-    # 2.  PATIENT INFORMATION CARD (compact - 18mm)
-    # ══════════════════════════════════════════════════════════════════
+    # 2. PATIENT INFORMATION CARD
     cy = pdf.get_y()
-    
     pdf.set_fill_color(*LIGHT)
     pdf.set_draw_color(*BORDER)
     pdf.set_line_width(0.2)
@@ -338,9 +330,7 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     
     pdf.set_y(cy + 20)
     
-    # ══════════════════════════════════════════════════════════════════
-    # 3.  AI DIAGNOSIS RESULT BANNER (compact - 18mm)
-    # ══════════════════════════════════════════════════════════════════
+    # 3. AI DIAGNOSIS RESULT BANNER
     pdf.ln(1)
     dy = pdf.get_y()
     banner_h = 18
@@ -396,11 +386,8 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     
     pdf.set_y(dy + banner_h + 2)
     
-    # ══════════════════════════════════════════════════════════════════
-    # 4.  CONFIDENCE PROGRESS BAR (compact - 8mm)
-    # ══════════════════════════════════════════════════════════════════
+    # 4. CONFIDENCE PROGRESS BAR
     by = pdf.get_y()
-    
     pdf.set_x(10)
     pdf.set_font("Arial", 'B', 5)
     pdf.set_text_color(*SLATE)
@@ -414,15 +401,11 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     pdf.rect(10, by2, 190, 4, 'F')
     pdf.set_fill_color(ar, ag, ab)
     pdf.rect(10, by2, bar_fill_w, 4, 'F')
-    
     pdf.set_y(by2 + 5)
     
-    # ══════════════════════════════════════════════════════════════════
-    # 5.  CLASS PROBABILITY TABLE (compact - 25mm)
-    # ══════════════════════════════════════════════════════════════════
+    # 5. CLASS PROBABILITY TABLE
     pdf.ln(0.5)
     tb_y = pdf.get_y()
-    
     pdf.set_fill_color(*DARK)
     pdf.rect(10, tb_y, 190, 6, 'F')
     pdf.set_fill_color(*RED)
@@ -438,7 +421,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     row_h      = 6
     
     CLASS_PROBS = {cls: probs[i] * 100 for i, cls in enumerate(CLASSES)}
-    
     CLASS_COLORS = {
         "Normal":       (34, 197, 94),
         "Murmur":       (239, 68, 68),
@@ -458,7 +440,7 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     
     tb_y += row_h
     
-    for ridx, (cls, prob) in enumerate(CLASS_PROBS.items()): 
+    for ridx, (cls, prob) in enumerate(CLASS_PROBS.items()):
         row_bg = (252, 252, 253) if ridx % 2 == 0 else (244, 246, 250)
         pdf.set_fill_color(*row_bg)
         pdf.set_draw_color(*BORDER)
@@ -519,9 +501,7 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     
     pdf.set_y(tb_y + 2)
     
-    # ══════════════════════════════════════════════════════════════════
-    # 6.  TWO-COLUMN CLINICAL CARDS (compact - 22mm)
-    # ══════════════════════════════════════════════════════════════════
+    # 6. TWO-COLUMN CLINICAL CARDS
     pdf.ln(0.5)
     cl_y   = pdf.get_y()
     card_h = 22
@@ -550,9 +530,7 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     
     pdf.set_y(cl_y + card_h + 1.5)
     
-    # ══════════════════════════════════════════════════════════════════
-    # 7.  SIGNAL VISUALIZATION - FIXED: Dynamic height, no cutoff
-    # ══════════════════════════════════════════════════════════════════
+    # 7. SIGNAL VISUALIZATION
     if img_path and os.path.exists(img_path):
         try:
             from PIL import Image as PILImage
@@ -579,30 +557,15 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
             pdf.cell(180, 3, safe_txt("SIGNAL VISUALIZATION  —  Temporal Waveform & Spectral Representation"), ln=0)
             pdf.set_y(viz_y + 6)
             
-            # ── FIX: Calculate proper image height based on view_option ──
             img_y = pdf.get_y()
-            
-            # Get image pixel dimensions
             img_w_px, img_h_px = img.size
             aspect_ratio = img_h_px / float(img_w_px)
-            
-            # Full page width
             pdf_img_w = 190
-            
-            # Calculate proportional height
             pdf_img_h = pdf_img_w * aspect_ratio
-            
-            # FIX: Different max heights for single vs both visualizations
-            if view_option == "Both (Recommended)":
-                max_img_h = 55  # Both plots need more space
-            else:
-                max_img_h = 28  # Single plot needs less space
-            
-            # Cap height if too large
+            max_img_h = 55 if view_option == "Both (Recommended)" else 28
             if pdf_img_h > max_img_h:
                 pdf_img_h = max_img_h
             
-            # Add background and image
             pdf.set_fill_color(*DARK)
             pdf.rect(10, img_y, 190, pdf_img_h + 1, 'F')
             pdf.image(img_path, x=10, y=img_y + 0.5, w=pdf_img_w, h=pdf_img_h)
@@ -610,12 +573,8 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
         except Exception:
             pass
     
-    # ══════════════════════════════════════════════════════════════════
-    # 8.  MEDICAL DISCLAIMER (at bottom of page)
-    # ══════════════════════════════════════════════════════════════════
-    # Position disclaimer at fixed position near bottom
+    # 8. MEDICAL DISCLAIMER
     dsc_y = 260
-    
     pdf.set_fill_color(255, 251, 235)
     pdf.set_draw_color(217, 166, 28)
     pdf.set_line_width(0.3)
@@ -638,9 +597,7 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
         "cardiologist before any clinical decision is made."
     ))
     
-    # ══════════════════════════════════════════════════════════════════
-    # 9.  FOOTER BAR
-    # ═════════════════════════════════════════════════════════════════
+    # 9. FOOTER BAR
     footer_y = 280
     pdf.set_fill_color(*DARK)
     pdf.rect(0, footer_y, 210, 10, 'F')
@@ -653,7 +610,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     pdf.cell(95, 3, safe_txt("CardioGuard AI | AI-Powered Cardiac Analysis Platform"), ln=0)
     pdf.cell(95, 3, safe_txt(f"{report_id} | Page 1 of 1"), ln=0, align='R')
     
-    # Save
     safe_filename = safe_txt(patient_name).replace(' ', '_').replace('/', '-')
     report_path   = os.path.join("reports", f"CardioGuard_Report_{safe_filename}.pdf")
     pdf.output(report_path)
@@ -663,22 +619,18 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
 # SHARED ANALYSIS UI (used by both upload & live)
 # =====================================================================
 def run_analysis_ui(y_signal, sr, source_name, source_label, model):
-    """Visualization + AI diagnosis + PDF — shared between Upload and Live modes."""
     unique_id = uuid.uuid4().hex[:6]
     temp_img_path = os.path.join("recordings", f"plot_{unique_id}.png")
-    
     total_duration = len(y_signal) / sr
     
     if len(y_signal) < sr * 0.5:
         st.error("Audio is too short. Please provide at least 0.5 seconds.")
         return
 
-    # ── Trim slider ──────────────────────────────────────────────────────
     st.markdown('<hr class="divider">', unsafe_allow_html=True)
     st.markdown('<div class="section-label">Audio Trimming & Range Selection</div>', unsafe_allow_html=True)
     
     default_end = min(float(total_duration), 10.0)
-    
     start_time, end_time = st.slider(
         "Select Audio Range (Select the best 5–10 seconds of relevant audio)",
         min_value=0.0,
@@ -700,13 +652,11 @@ def run_analysis_ui(y_signal, sr, source_name, source_label, model):
         return
     duration_used = end_time - start_time
     
-    # Playable trimmed audio
     trimmed_io = io.BytesIO()
     y_int16 = np.clip(y_work * 32767, -32768, 32767).astype(np.int16)
     wavfile.write(trimmed_io, sr, y_int16)
     st.audio(trimmed_io.getvalue(), format="audio/wav")
     
-    # ── Visualization ──────────────────────────────────────────────────────────
     st.markdown('<hr class="divider">', unsafe_allow_html=True)
     st.markdown('<div class="section-label">Step 02 — Signal Analysis</div>', unsafe_allow_html=True)
     st.subheader(" Interactive Visualizations")
@@ -724,8 +674,6 @@ def run_analysis_ui(y_signal, sr, source_name, source_label, model):
         plt.close(fig)
     
     st.markdown('<hr class="divider">', unsafe_allow_html=True)
-    
-    # ── Analyze button ─────────────────────────────────────────────────────────
     st.markdown('<div class="section-label">Step 03 — AI Diagnosis</div>', unsafe_allow_html=True)
     col_btn, col_blank = st.columns([1, 2])
     with col_btn:
@@ -810,7 +758,6 @@ def run_analysis_ui(y_signal, sr, source_name, source_label, model):
             </div>
             """, unsafe_allow_html=True)
         
-        # ── PDF Report ────────────────────────────────────────────────────────
         st.markdown('<hr class="divider">', unsafe_allow_html=True)
         st.markdown('<div class="section-label">Generate PDF Medical Report</div>', unsafe_allow_html=True)
         
@@ -835,7 +782,6 @@ def run_analysis_ui(y_signal, sr, source_name, source_label, model):
                     st.session_state[f'pdf_filename_{source_label}'] = os.path.basename(report_path)
                     st.success(f"✅ Report successfully generated for {pt_name}!")
         
-        # Download button FORM ke bahar
         if st.session_state.get(f'pdf_bytes_{source_label}'):
             st.download_button(
                 label="📥 Download PDF Report",
@@ -860,7 +806,6 @@ def main():
     menu = st.sidebar.radio("Go To:", ["Upload & Diagnostics", "Model Insights / Analytics"])
     model = load_ai_model()
     
-    # ── Model Insights ────────────────────────────────────────────────────────
     if menu == "Model Insights / Analytics":
         st.title(" Model Insights & Performance Analytics")
         st.markdown('<hr class="divider">', unsafe_allow_html=True)
@@ -885,7 +830,6 @@ Total params: 88,900
         st.info("The model is intended to classify research audio into Normal, Murmur, Extrasystole, and Artifact categories. Displayed metrics require independent verification.")
         return
     
-    # ── Upload & Diagnostics ──────────────────────────────────────────────────
     st.markdown("""
     <div class="header-wrap">
         <div class="badge">AI-Powered Cardiac Analysis</div>
@@ -900,8 +844,6 @@ Total params: 88,900
         st.error("❌ Model failed to load. Please check the terminal for errors.")
     
     st.markdown('<hr class="divider">', unsafe_allow_html=True)
-    
-    # ── INPUT MODE TABS ──────────────────────────────────────────────────────
     st.markdown('<div class="section-label">Step 01 — Choose Audio Input Method</div>', unsafe_allow_html=True)
     input_mode = st.radio(
         "Audio Input Method:",
@@ -912,9 +854,7 @@ Total params: 88,900
     
     st.markdown('<hr class="divider">', unsafe_allow_html=True)
     
-    # ══════════════════════════════════════════════════════════════════════════
     # MODE 1 — UPLOAD
-    # ═════════════════════════════════════════════════════════════════════════
     if input_mode == "📁 Upload Audio File":
         st.subheader("🎙️ Upload Heartbeat Recording")
         uploaded_file = st.file_uploader(
@@ -937,9 +877,7 @@ Total params: 88,900
             if y_full is not None and len(y_full) >= sr_full * 0.5:
                 run_analysis_ui(y_full, sr_full, uploaded_file.name, "upload", model)
     
-    # ══════════════════════════════════════════════════════════════════════════
     # MODE 2 — LIVE RECORDING
-    # ══════════════════════════════════════════════════════════════════════════
     else:
         st.subheader("🎙️ Live Heartbeat Recording")
         st.markdown("""
@@ -963,7 +901,6 @@ Total params: 88,900
         st.button("🔄 Record Again", key="reset_live_button", on_click=reset_live)
         recording = st.audio_input(
             "Record audio",
-            sample_rate=22050,
             key="live_capture",
         )
 
@@ -975,6 +912,9 @@ Total params: 88,900
                     if key.endswith("_live"):
                         del st.session_state[key]
                 y_live, sr_live = load_audio_signal(raw)
+                if y_live is None or sr_live is None:
+                    st.error("Recorded audio decode nahi ho saki. Dobara record karein.")
+                    return
                 st.session_state["live_audio"] = y_live
                 st.session_state["live_sr"] = sr_live
                 st.session_state["live_source_id"] = source_id
@@ -993,7 +933,7 @@ Total params: 88,900
                     if st.session_state.get("live_analysis_ready", False):
                         run_analysis_ui(y_live, sr_live, "Live Microphone Recording", "live", model)
 
-    # ── Footer ───────────────────────────────────────────────────────────────
+    # Footer
     st.markdown('<hr class="divider">', unsafe_allow_html=True)
     st.markdown('<div class="section-label">Methodology</div>', unsafe_allow_html=True)
     c1, c2, c3 = st.columns(3)
@@ -1020,3 +960,4 @@ Total params: 88,900
 
 if __name__ == "__main__":
     main()
+```[cite: 3]
