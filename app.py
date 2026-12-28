@@ -877,7 +877,9 @@ Total params: 88,900
             if y_full is not None and len(y_full) >= sr_full * 0.5:
                 run_analysis_ui(y_full, sr_full, uploaded_file.name, "upload", model)
     
+# ══════════════════════════════════════════════════════════════════════════
     # MODE 2 — LIVE RECORDING
+    # ══════════════════════════════════════════════════════════════════════════
     else:
         st.subheader("🎙️ Live Heartbeat Recording")
         st.markdown("""
@@ -891,72 +893,51 @@ Total params: 88,900
         """, unsafe_allow_html=True)
         st.warning("Research and education only. A computer microphone cannot replace a clinical stethoscope.")
 
+        live_key_ver = st.session_state.get("live_key_ver", 0)
+
         def reset_live():
             for key in list(st.session_state.keys()):
-                if (key in ("live_capture", "live_audio", "live_sr",
-                            "live_analysis_ready", "live_source_id")
+                if (key.startswith("live_capture")
+                        or key in ("live_audio", "live_sr", "live_analysis_ready", "live_source_id")
                         or key.endswith("_live")):
                     del st.session_state[key]
+            st.session_state["live_key_ver"] = st.session_state.get("live_key_ver", 0) + 1
 
         st.button("🔄 Record Again", key="reset_live_button", on_click=reset_live)
-        recording = st.audio_input(
-            "Record audio",
-            key="live_capture",
-        )
 
-        if recording is not None:
-            raw = recording.getvalue()
-            source_id = hashlib.sha256(raw).hexdigest()
-            if st.session_state.get("live_source_id") != source_id:
-                for key in list(st.session_state.keys()):
-                    if key.endswith("_live"):
-                        del st.session_state[key]
-                y_live, sr_live = load_audio_signal(raw)
-                if y_live is None or sr_live is None:
-                    st.error("Recorded audio decode nahi ho saki. Dobara record karein.")
-                    return
-                st.session_state["live_audio"] = y_live
-                st.session_state["live_sr"] = sr_live
-                st.session_state["live_source_id"] = source_id
-                st.session_state["live_analysis_ready"] = False
+        if not hasattr(st, "audio_input"):
+            st.error("Aapke Streamlit version mein `st.audio_input` available nahi hai. `requirements.txt` mein `streamlit>=1.40.0` update karein.")
+        else:
+            recording = st.audio_input(
+                "Record audio",
+                key=f"live_capture_{live_key_ver}",
+            )
 
-            y_live = st.session_state.get("live_audio")
-            sr_live = st.session_state.get("live_sr")
-            if y_live is not None and sr_live:
-                duration = len(y_live) / sr_live
-                if duration < 0.5:
-                    st.error("Recording is too short. Please record at least 0.5 seconds.")
-                else:
-                    st.success(f"Recording captured: {duration:.1f} seconds")
-                    if st.button("Use This Recording & Analyze", key="use_live"):
-                        st.session_state["live_analysis_ready"] = True
-                    if st.session_state.get("live_analysis_ready", False):
-                        run_analysis_ui(y_live, sr_live, "Live Microphone Recording", "live", model)
+            if recording is not None:
+                raw = recording.getvalue()
+                source_id = hashlib.sha256(raw).hexdigest()
+                if st.session_state.get("live_source_id") != source_id:
+                    for key in list(st.session_state.keys()):
+                        if key.endswith("_live"):
+                            del st.session_state[key]
+                    y_live, sr_live = load_audio_signal(raw)
+                    if y_live is None or sr_live is None:
+                        st.error("Recorded audio decode nahi ho saki. Dobara record karein.")
+                    else:
+                        st.session_state["live_audio"] = y_live
+                        st.session_state["live_sr"] = sr_live
+                        st.session_state["live_source_id"] = source_id
+                        st.session_state["live_analysis_ready"] = False
 
-    # Footer
-    st.markdown('<hr class="divider">', unsafe_allow_html=True)
-    st.markdown('<div class="section-label">Methodology</div>', unsafe_allow_html=True)
-    c1, c2, c3 = st.columns(3)
-    steps = [
-        ("01", "Audio Acquisition", "Upload a recorded heartbeat in WAV or MP3 format, or record live using your microphone or digital stethoscope."),
-        ("02", "Feature Extraction", "MFCC (Mel-frequency cepstral coefficients) are extracted using Librosa, followed by temporal-spectral analysis."),
-        ("03", "Deep Learning Classification", "The trained CNN model classifies the signal into 4 cardiac classes along with a confidence score."),
-    ]
-    for col, (num, title, desc) in zip([c1, c2, c3], steps):
-        with col:
-            st.markdown(f"""
-            <div class="step-card">
-                <div class="step-num">Step {num}</div>
-                <h4>{title}</h4>
-                <p>{desc}</p>
-            </div>
-            """, unsafe_allow_html=True)
-    
-    st.markdown("""
-    <div class="footer">
-        CardioGuard AI  &nbsp;· &nbsp; For Research & Educational Purposes Only
-    </div>
-    """, unsafe_allow_html=True)
-
-if __name__ == "__main__":
-    main()
+                y_live = st.session_state.get("live_audio")
+                sr_live = st.session_state.get("live_sr")
+                if y_live is not None and sr_live:
+                    duration = len(y_live) / sr_live
+                    if duration < 0.5:
+                        st.error("Recording is too short. Please record at least 0.5 seconds.")
+                    else:
+                        st.success(f"Recording captured: {duration:.1f} seconds")
+                        if st.button("Use This Recording & Analyze", key="use_live"):
+                            st.session_state["live_analysis_ready"] = True
+                        if st.session_state.get("live_analysis_ready", False):
+                            run_analysis_ui(y_live, sr_live, "Live Microphone Recording", "live", model)
