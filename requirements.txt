@@ -1,12 +1,13 @@
 # Core
-streamlit
+streamlit>=1.40.0
 numpy
 pandas
 
 # Audio Processing
-librosa
-soundfile
+librosa>=0.10.0
+soundfile>=0.12.1
 scipy
+av
 
 # Machine Learning & Deep Learning
 scikit-learn
@@ -21,7 +22,3 @@ seaborn
 # Utilities
 Pillow
 fpdf
-
-# for fixing the live audio 
-streamlit-webrtc
-av
