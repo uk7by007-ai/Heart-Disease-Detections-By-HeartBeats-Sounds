@@ -7,6 +7,8 @@ import os
 import uuid
 import hashlib
 import tempfile
+import subprocess
+import shutil
 from datetime import datetime
 import pandas as pd
 import scipy.io.wavfile as wavfile
@@ -148,49 +150,70 @@ def load_ai_model():
         return None
 
 
-def _sniff_suffix(data: bytes) -> str:
-    """Magic bytes se file format detect karta hai taake temp file ka extension sahi ho."""
+def _sniff_suffix(data: bytes, original_name: str = "") -> str:
+    """Magic bytes se format detect karta hai; fail ho to original filename extension use karta hai."""
     try:
-        if len(data) < 12:
-            return ".audio"
-        if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
-            return ".wav"
-        if data[:3] == b"ID3" or (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
-            return ".mp3"
-        if data[:4] == b"fLaC":
-            return ".flac"
-        if data[:4] == b"OggS":
-            return ".ogg"
-        if data[:4] == b"\x1a\x45\xdf\xa3":
-            return ".webm"   # Browser st.audio_input often outputs WebM/Opus
-        if data[4:8] == b"ftyp":
-            return ".m4a"
-        if data[:4] == b"FORM":
-            return ".aiff"
-        return ".audio"
+        if len(data) >= 12:
+            if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+                return ".wav"
+            if data[:3] == b"ID3" or (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+                return ".mp3"
+            if data[:4] == b"fLaC":
+                return ".flac"
+            if data[:4] == b"OggS":
+                return ".ogg"
+            if data[:4] == b"\x1a\x45\xdf\xa3":
+                return ".webm"
+            if data[4:8] == b"ftyp":
+                return ".m4a"
+            if data[:4] == b"FORM":
+                return ".aiff"
     except Exception:
-        return ".audio"
+        pass
+
+    if original_name:
+        ext = os.path.splitext(original_name)[1].lower()
+        if ext in (".wav", ".mp3", ".flac", ".ogg", ".webm", ".m4a", ".aiff", ".aac"):
+            return ext
+    return ".audio"
 
 
 def _decode_with_av(tmp_path: str, target_sr: int = 22050):
-    """PyAV se MP3, WebM/Opus, M4A, OGG, WAV ko mono 22050 Hz float32 mein decode karta hai."""
+    """PyAV decoder with safe flush handling (no manual resample(None) crash)."""
     if av is None:
         raise ImportError("PyAV (av) installed nahi hai. requirements.txt mein `av` add karein.")
     container = av.open(tmp_path)
+    chunks = []
     try:
         if not container.streams.audio:
             raise ValueError("File mein koi audio stream nahi mili.")
         audio_stream = container.streams.audio[0]
         resampler = av.AudioResampler(format="fltp", layout="mono", rate=target_sr)
-        chunks = []
-        for frame in container.decode(audio_stream):
-            for out_frame in resampler.resample(frame):
+
+        try:
+            for frame in container.decode(audio_stream):
+                try:
+                    out_frames = resampler.resample(frame)
+                except Exception:
+                    out_frames = []
+                for out_frame in out_frames:
+                    chunks.append(out_frame.to_ndarray().reshape(-1))
+        except Exception as decode_err:
+            # Agar kuch frames mil gaye hain to unhi se kaam chalayenge, warna error aage pass karo
+            if not chunks:
+                raise decode_err
+
+        # Safe flush
+        try:
+            for out_frame in resampler.resample(None):
                 chunks.append(out_frame.to_ndarray().reshape(-1))
-        # Flush resampler
-        for out_frame in resampler.resample(None):
-            chunks.append(out_frame.to_ndarray().reshape(-1))
+        except Exception:
+            pass
     finally:
-        container.close()
+        try:
+            container.close()
+        except Exception:
+            pass
 
     if not chunks:
         raise ValueError("Decoded audio empty hai.")
@@ -198,17 +221,58 @@ def _decode_with_av(tmp_path: str, target_sr: int = 22050):
     return y, target_sr
 
 
-def load_audio_signal(audio_bytes: bytes):
+def _decode_with_ffmpeg(tmp_path: str, target_sr: int = 22050):
+    """ffmpeg CLI se raw float32 PCM decode karta hai (agar ffmpeg installed ho)."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg binary nahi mili (packages.txt mein `ffmpeg` add karein).")
+
+    cmd = [
+        ffmpeg_bin,
+        "-v", "error",
+        "-i", tmp_path,
+        "-ac", "1",
+        "-ar", str(target_sr),
+        "-f", "f32le",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        err_txt = proc.stderr.decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(f"ffmpeg exit {proc.returncode}: {err_txt[:200]}")
+    if not proc.stdout:
+        raise ValueError("ffmpeg ne empty audio return kiya.")
+    y = np.frombuffer(proc.stdout, dtype=np.float32).copy()
+    return y, target_sr
+
+
+def load_audio_signal(audio_bytes: bytes, original_name: str = ""):
     """
-    Robust loader:
-    1) Magic bytes se sahi extension deta hai (.wav / .mp3 / .webm / .ogg / .flac / .m4a)
-    2) Pehle librosa.load try karta hai
-    3) Fail hone par PyAV (av) se decode karta hai
-    4) Dono fail hon to asli error dikhata hai
+    4-layer robust decoder:
+    0) File size sanity check (240B jaisi corrupt/LFS pointer file detect karta hai)
+    1) librosa.load (soundfile -> audioread)
+    2) PyAV (fixed flush)
+    3) ffmpeg subprocess
+    4) scipy wavfile (WAV only)
     """
     tmp_path = None
     try:
-        suffix = _sniff_suffix(audio_bytes)
+        file_size = len(audio_bytes)
+        if file_size == 0:
+            st.error("❌ File empty hai (0 bytes).")
+            return None, None
+
+        # Git LFS pointer ya corrupted chhoti file ka detection
+        if file_size < 500:
+            preview = audio_bytes[:120].decode("utf-8", errors="ignore")
+            if "git-lfs" in preview or "version https://git-lfs" in preview:
+                st.error(
+                    f"❌ Ye file sirf {file_size} bytes ki hai aur ye **Git LFS pointer** lagti hai, "
+                    "asli audio nahi. GitHub se file ko properly download karein (ya `git lfs pull` karein)."
+                )
+                return None, None
+
+        suffix = _sniff_suffix(audio_bytes, original_name)
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_file:
             tmp_file.write(audio_bytes)
             tmp_path = tmp_file.name
@@ -216,39 +280,50 @@ def load_audio_signal(audio_bytes: bytes):
         errors = []
         y, sr = None, None
 
-        # Attempt 1: librosa (soundfile / audioread)
+        # 1) librosa
         try:
             y, sr = librosa.load(tmp_path, sr=22050, mono=True)
         except Exception as e1:
             errors.append(f"librosa[{type(e1).__name__}]: {e1}")
 
-        # Attempt 2: PyAV fallback
+        # 2) PyAV
         if y is None or len(y) == 0:
             try:
                 y, sr = _decode_with_av(tmp_path, 22050)
             except Exception as e2:
                 errors.append(f"pyav[{type(e2).__name__}]: {e2}")
 
-        # Attempt 3: scipy wavfile (sirf WAV ke liye last resort)
+        # 3) ffmpeg CLI
+        if y is None or len(y) == 0:
+            try:
+                y, sr = _decode_with_ffmpeg(tmp_path, 22050)
+            except Exception as e3:
+                errors.append(f"ffmpeg[{type(e3).__name__}]: {e3}")
+
+        # 4) scipy WAV fallback
         if (y is None or len(y) == 0) and suffix == ".wav":
             try:
                 sr_raw, data = wavfile.read(tmp_path)
                 data = data.astype(np.float32)
                 if data.ndim > 1:
                     data = data.mean(axis=1)
-                if np.issubdtype(data.dtype, np.integer) or np.max(np.abs(data)) > 1.0:
-                    max_val = float(np.max(np.abs(data))) or 1.0
-                    if max_val > 32768:
-                        data = data / 2147483648.0
-                    elif max_val > 1.0:
-                        data = data / 32768.0
-                y = data
-                sr = sr_raw
-            except Exception as e3:
-                errors.append(f"scipy[{type(e3).__name__}]: {e3}")
+                mx = float(np.max(np.abs(data))) if len(data) else 0.0
+                if mx > 32768:
+                    data = data / 2147483648.0
+                elif mx > 1.0:
+                    data = data / 32768.0
+                y, sr = data, sr_raw
+            except Exception as e4:
+                errors.append(f"scipy[{type(e4).__name__}]: {e4}")
 
         if y is None or len(y) == 0:
-            st.error("❌ Audio decode fail ho gaya: " + " | ".join(errors))
+            extra = ""
+            if file_size < 2000:
+                extra = (
+                    f" (File ka size sirf {file_size} bytes hai — asli audio file kam se kam kuch KB ki hoti hai; "
+                    "lagta hai file corrupted ya Git LFS pointer hai.)"
+                )
+            st.error("❌ Audio decode fail ho gaya: " + " | ".join(errors) + extra)
             return None, None
 
         if not np.isfinite(y).all():
@@ -275,7 +350,7 @@ def extract_features_from_signal(y: np.ndarray, sr: int, n_mfcc: int = 40):
 
 
 # =====================================================================
-# PLOT FUNCTION - FIXED for proper aspect ratio
+# PLOT FUNCTION
 # =====================================================================
 def plot_analysis(y: np.ndarray, sr: int, view_option: str, accent: str = "#e53e3e", save_img_path=None):
     if view_option == "Both (Recommended)":
@@ -321,7 +396,7 @@ def plot_analysis(y: np.ndarray, sr: int, view_option: str, accent: str = "#e53e
 
 
 # =====================================================================
-# PDF REPORT GENERATOR — FIXED: Single page, proper image sizing
+# PDF REPORT GENERATOR (COMPLETE)
 # =====================================================================
 def generate_pdf_report(patient_name, file_name, duration, prediction, confidence, info, img_path, probs, view_option):
     if FPDF is None:
@@ -727,7 +802,7 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
 
 
 # =====================================================================
-# SHARED ANALYSIS UI (used by both upload & live)
+# SHARED ANALYSIS UI (COMPLETE)
 # =====================================================================
 def run_analysis_ui(y_signal, sr, source_name, source_label, model):
     unique_id = uuid.uuid4().hex[:6]
@@ -987,7 +1062,7 @@ Total params: 88,900
             with open(save_path, "wb") as f:
                 f.write(audio_bytes)
 
-            y_full, sr_full = load_audio_signal(audio_bytes)
+            y_full, sr_full = load_audio_signal(audio_bytes, uploaded_file.name)
             if y_full is not None and len(y_full) >= sr_full * 0.5:
                 run_analysis_ui(y_full, sr_full, uploaded_file.name, "upload", model)
 
@@ -1032,7 +1107,7 @@ Total params: 88,900
                     for key in list(st.session_state.keys()):
                         if key.endswith("_live"):
                             del st.session_state[key]
-                    y_live, sr_live = load_audio_signal(raw)
+                    y_live, sr_live = load_audio_signal(raw, "live.webm")
                     if y_live is None or sr_live is None:
                         st.error("Recorded audio decode nahi ho saki. Dobara record karein.")
                     else:
