@@ -1,9 +1,11 @@
-streamlit>=1.40.0
-librosa>=0.10.0
-soundfile>=0.12.1
-av
-fpdf
+streamlit>=1.41.0
+tensorflow-cpu>=2.16.2,<2.20
 numpy
 pandas
 scipy
+librosa>=0.10.0
+soundfile>=0.12.1
 matplotlib
+av
+fpdf
+pillow
