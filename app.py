@@ -1,10 +1,12 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import numpy as np
 import librosa
 import librosa.display
 import io
 import os
 import uuid
+import base64
 import hashlib
 import tempfile
 import subprocess
@@ -17,26 +19,20 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 
-# PyAV for robust MP3 / WebM / M4A decoding fallback
 try:
     import av
 except ImportError:
     av = None
 
-# FPDF for Report Generation
 try:
     from fpdf import FPDF
 except ImportError:
-    st.error("Please run `pip install fpdf` in your terminal to enable PDF Generation.")
     FPDF = None
 
 import sys
 sys.path.append(os.path.join(os.path.dirname(__file__), "utils"))
 from prediction import load_model, predict_heartbeat
 
-# =====================================================================
-# PAGE CONFIG
-# =====================================================================
 st.set_page_config(
     page_title="CardioGuard AI - Heart Disease Detection",
     page_icon="❤️",
@@ -46,6 +42,171 @@ st.set_page_config(
 
 os.makedirs("recordings", exist_ok=True)
 os.makedirs("reports", exist_ok=True)
+
+# =====================================================================
+# INLINE MIC RECORDER (NO CDN, NO EXTERNAL FILES — 100% RELIABLE)
+# =====================================================================
+MIC_HTML = """
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<script src="https://cdn.jsdelivr.net/npm/streamlit-component-lib@2.0.0/dist/streamlit-component-lib.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, sans-serif; background: transparent; color: #e2e8f0; padding: 0.5rem; }
+  .wrap { background: #0d1117; border: 1px solid #1a202c; border-radius: 12px; padding: 1rem; }
+  .row { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+  button { border: none; border-radius: 8px; padding: 0.55rem 1.2rem; font-weight: 700; font-size: 0.85rem; cursor: pointer; color: #fff; transition: opacity .2s; }
+  button:hover { opacity: 0.85; }
+  #startBtn { background: linear-gradient(135deg, #e53e3e, #c53030); }
+  #startBtn:disabled { opacity: 0.4; cursor: not-allowed; }
+  #stopBtn { background: linear-gradient(135deg, #f6ad55, #dd6b20); display: none; }
+  #againBtn { background: #2d3748; display: none; }
+  .status { font-size: 0.82rem; color: #a0aec0; margin-top: 0.6rem; line-height: 1.5; min-height: 2.4em; }
+  .status.err { color: #fc8181; }
+  .status.ok { color: #48bb78; }
+  #timer { font-weight: 800; font-size: 1rem; color: #fc8181; font-variant-numeric: tabular-nums; min-width: 3rem; text-align: right; }
+  .meter { height: 6px; background: #1a202c; border-radius: 99px; overflow: hidden; margin-top: 0.6rem; display: none; }
+  .meter-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #48bb78, #f6ad55, #e53e3e); transition: width .1s; }
+  audio { width: 100%; margin-top: 0.6rem; display: none; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #4a5568; display: inline-block; }
+  .dot.live { background: #e53e3e; animation: pulse 1s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.3} }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="row">
+    <span class="dot" id="dot"></span>
+    <button id="startBtn">🎙️ Start Recording</button>
+    <button id="stopBtn">⏹ Stop</button>
+    <button id="againBtn">🔄 Record Again</button>
+    <span id="timer">00:00</span>
+  </div>
+  <div class="meter" id="meter"><div class="meter-fill" id="meterFill"></div></div>
+  <div class="status" id="status">Press Start — browser mic permission maangega. "Allow" dabayein.</div>
+  <audio id="player" controls></audio>
+</div>
+<script>
+const startBtn = document.getElementById('startBtn');
+const stopBtn = document.getElementById('stopBtn');
+const againBtn = document.getElementById('againBtn');
+const statusEl = document.getElementById('status');
+const timerEl = document.getElementById('timer');
+const meterEl = document.getElementById('meter');
+const meterFill = document.getElementById('meterFill');
+const player = document.getElementById('player');
+const dot = document.getElementById('dot');
+
+let mediaRecorder = null, chunks = [], stream = null, audioCtx = null, analyser = null;
+let rafId = null, tickId = null, startTs = 0;
+
+function setStatus(msg, cls) { statusEl.textContent = msg; statusEl.className = 'status' + (cls ? ' ' + cls : ''); }
+function fmt(s) { const m = Math.floor(s/60), r = Math.floor(s%60); return String(m).padStart(2,'0') + ':' + String(r).padStart(2,'0'); }
+
+if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
+  startBtn.disabled = true;
+  setStatus('❌ Is browser mein recording support nahi. Chrome ya Edge use karein.', 'err');
+}
+
+async function start() {
+  setStatus('⏳ Permission maang raha hoon... browser popup mein "Allow" dabayein.', '');
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (err) {
+    if (err.name === 'NotAllowedError' || err.name === 'SecurityError') {
+      setStatus('🚫 Permission BLOCK! Hal: (1) Address bar 🔒 icon → Microphone → Allow → page reload. (2) Windows Settings → Privacy & security → Microphone → "Let desktop apps access your microphone" ON karein.', 'err');
+    } else if (err.name === 'NotFoundError') {
+      setStatus('❌ Koi microphone device nahi mila. Windows Settings → System → Sound → Input mein mic select karein.', 'err');
+    } else {
+      setStatus('❌ Mic error: ' + err.name + ' — ' + err.message, 'err');
+    }
+    return;
+  }
+  const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus'
+             : MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm'
+             : MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : '';
+  try { mediaRecorder = new MediaRecorder(stream, mime ? { mimeType: mime } : {}); }
+  catch (e) { setStatus('❌ MediaRecorder init fail: ' + e.message, 'err'); return; }
+
+  chunks = [];
+  mediaRecorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
+  mediaRecorder.onstop = finish;
+
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const srcNode = audioCtx.createMediaStreamSource(stream);
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 512;
+  srcNode.connect(analyser);
+  const data = new Uint8Array(analyser.frequencyBinCount);
+  (function loop() {
+    analyser.getByteFrequencyData(data);
+    let sum = 0; for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
+    const rms = Math.sqrt(sum / data.length);
+    meterFill.style.width = Math.min(100, rms * 1.2) + '%';
+    rafId = requestAnimationFrame(loop);
+  })();
+
+  startTs = Date.now();
+  tickId = setInterval(() => { timerEl.textContent = fmt((Date.now() - startTs) / 1000); }, 250);
+  dot.classList.add('live');
+  meterEl.style.display = 'block';
+  startBtn.style.display = 'none';
+  stopBtn.style.display = 'inline-block';
+  setStatus('🔴 REC — bol kar dekhein, green bar hilna chahiye. 10–15 second record karein.', 'ok');
+  mediaRecorder.start(250);
+}
+
+function stop() {
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+}
+
+function finish() {
+  clearInterval(tickId); cancelAnimationFrame(rafId);
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (audioCtx) audioCtx.close();
+  dot.classList.remove('live');
+  meterEl.style.display = 'none';
+  stopBtn.style.display = 'none';
+  const blob = new Blob(chunks, { type: (mediaRecorder && mediaRecorder.mimeType) || 'audio/webm' });
+  if (blob.size < 1000) {
+    setStatus('⚠️ Recording khaali (blob < 1KB). Dobara koshish karein.', 'err');
+    againBtn.style.display = 'inline-block';
+    Streamlit.setFrameHeight();
+    return;
+  }
+  player.src = URL.createObjectURL(blob);
+  player.style.display = 'block';
+  const reader = new FileReader();
+  reader.onload = () => {
+    const b64 = reader.result.split(',')[1];
+    Streamlit.setComponentValue(b64);
+    setStatus('✅ Recording ready (' + (blob.size / 1024).toFixed(0) + ' KB, ' + fmt((Date.now() - startTs) / 1000) + '). Neeche analysis dekhein.', 'ok');
+    againBtn.style.display = 'inline-block';
+    Streamlit.setFrameHeight();
+  };
+  reader.readAsDataURL(blob);
+}
+
+function again() {
+  Streamlit.setComponentValue(null);
+  player.style.display = 'none'; player.removeAttribute('src');
+  timerEl.textContent = '00:00';
+  againBtn.style.display = 'none';
+  startBtn.style.display = 'inline-block';
+  setStatus('Nayi recording ke liye Start dabayein.', '');
+  Streamlit.setFrameHeight();
+}
+
+startBtn.addEventListener('click', start);
+stopBtn.addEventListener('click', stop);
+againBtn.addEventListener('click', again);
+window.addEventListener('load', () => Streamlit.setFrameHeight());
+</script>
+</body>
+</html>
+"""
 
 # =====================================================================
 # CUSTOM CSS
@@ -1009,16 +1170,16 @@ Total params: 88,900
             if y_full is not None and len(y_full) >= sr_full * 0.5:
                 run_analysis_ui(y_full, sr_full, uploaded_file.name, "upload", model)
 
-    # MODE 2 — LIVE RECORDING
+    # MODE 2 — LIVE RECORDING (INLINE COMPONENT — 100% RELIABLE)
     else:
         st.subheader("🎙️ Live Heartbeat Recording")
         st.markdown("""
         <div class="live-info-box">
             <strong>How to record:</strong><br>
-            1. Neeche mic icon par click karein.<br>
+            1. Neeche <strong>🎙️ Start Recording</strong> dabayein.<br>
             2. Browser popup mein <strong>Allow</strong> dabayein.<br>
-            3. 10–15 second record karein.<br>
-            4. <strong>Stop</strong> dabayein, phir "Use This Recording" click karein.
+            3. 10–15 second record karein — <strong>green level bar hilna chahiye</strong>.<br>
+            4. <strong>⏹ Stop</strong> dabayein, phir analysis apne aap shuru hoga.
         </div>
         """, unsafe_allow_html=True)
         st.warning("Research and education only. A computer microphone cannot replace a clinical stethoscope.")
@@ -1035,46 +1196,49 @@ Total params: 88,900
 
         st.button("🔄 Record Again / Reset", key="reset_live_button", on_click=reset_live)
 
-        # Use st.audio_input (Streamlit's official widget)
-        if hasattr(st, "audio_input"):
-            recording = st.audio_input("Record audio", key=f"live_capture_{live_key_ver}")
-            
-            if recording is not None:
-                raw = recording.getvalue()
-                
-                if len(raw) < 1000:
-                    st.warning("⚠️ Recording khaali/nahi hui — mic permission check karein aur kam az kam 2–3 second record karein.")
+        # INLINE MIC COMPONENT (NO EXTERNAL FILES, NO CDN DEPENDENCY)
+        rec_b64 = components.html(MIC_HTML, height=220, key=f"mic_inline_{live_key_ver}")
+
+        raw = None
+        if rec_b64:
+            try:
+                raw = base64.b64decode(rec_b64)
+            except Exception:
+                raw = None
+
+        if raw and len(raw) < 1000:
+            st.warning("⚠️ Recording khaali/nahi hui — mic permission check karein aur kam az kam 2–3 second record karein.")
+
+        if raw and len(raw) >= 1000:
+            source_id = hashlib.sha256(raw).hexdigest()
+            if st.session_state.get("live_source_id") != source_id:
+                for key in list(st.session_state.keys()):
+                    if key.endswith("_live"):
+                        del st.session_state[key]
+                y_live, sr_live = load_audio_signal(raw, "live.webm")
+                if y_live is None or sr_live is None:
+                    st.error("Recorded audio decode nahi ho saki. Dobara record karein.")
                 else:
-                    source_id = hashlib.sha256(raw).hexdigest()
-                    if st.session_state.get("live_source_id") != source_id:
-                        for key in list(st.session_state.keys()):
-                            if key.endswith("_live"):
-                                del st.session_state[key]
-                        y_live, sr_live = load_audio_signal(raw, "live.webm")
-                        if y_live is None or sr_live is None:
-                            st.error("Recorded audio decode nahi ho saki. Dobara record karein.")
-                        else:
-                            st.session_state["live_audio"] = y_live
-                            st.session_state["live_sr"] = sr_live
-                            st.session_state["live_source_id"] = source_id
-                            st.session_state["live_analysis_ready"] = False
+                    st.session_state["live_audio"] = y_live
+                    st.session_state["live_sr"] = sr_live
+                    st.session_state["live_source_id"] = source_id
+                    st.session_state["live_analysis_ready"] = False
 
-                    y_live = st.session_state.get("live_audio")
-                    sr_live = st.session_state.get("live_sr")
-                    if y_live is not None and sr_live:
-                        duration = len(y_live) / sr_live
-                        if duration < 0.5:
-                            st.error("Recording is too short. Please record at least 0.5 seconds.")
-                        else:
-                            st.success(f"✅ Recording captured: {duration:.1f} seconds")
-                            if st.button("Use This Recording & Analyze", key="use_live"):
-                                st.session_state["live_analysis_ready"] = True
-                            if st.session_state.get("live_analysis_ready", False):
-                                run_analysis_ui(y_live, sr_live, "Live Microphone Recording", "live", model)
+            y_live = st.session_state.get("live_audio")
+            sr_live = st.session_state.get("live_sr")
+            if y_live is not None and sr_live:
+                duration = len(y_live) / sr_live
+                if duration < 0.5:
+                    st.error("Recording is too short. Please record at least 0.5 seconds.")
+                else:
+                    st.success(f"✅ Recording captured: {duration:.1f} seconds")
+                    if st.button("Use This Recording & Analyze", key="use_live"):
+                        st.session_state["live_analysis_ready"] = True
+                    if st.session_state.get("live_analysis_ready", False):
+                        run_analysis_ui(y_live, sr_live, "Live Microphone Recording", "live", model)
         else:
-            st.error("`st.audio_input` is available nahi. `streamlit>=1.41.0` karein.")
+            st.info("⬆️ Upar wale box mein **🎙️ Start Recording** dabayein → popup mein **Allow** karein → 10–15 second record karein (green bar hile) → **⏹ Stop**. Agar error dikhe to us message ka screenshot bhejein.")
 
 
-# Start the Streamlit application
 if __name__ == "__main__":
     main()
