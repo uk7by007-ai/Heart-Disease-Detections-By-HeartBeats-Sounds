@@ -1,12 +1,10 @@
 import streamlit as st
-import streamlit.components.v1 as components
 import numpy as np
 import librosa
 import librosa.display
 import io
 import os
 import uuid
-import base64
 import hashlib
 import tempfile
 import subprocess
@@ -37,7 +35,7 @@ sys.path.append(os.path.join(os.path.dirname(__file__), "utils"))
 from prediction import load_model, predict_heartbeat
 
 # =====================================================================
-# PAGE CONFIG & ROBUST FOLDER MANAGEMENT
+# PAGE CONFIG
 # =====================================================================
 st.set_page_config(
     page_title="CardioGuard AI - Heart Disease Detection",
@@ -48,22 +46,6 @@ st.set_page_config(
 
 os.makedirs("recordings", exist_ok=True)
 os.makedirs("reports", exist_ok=True)
-
-# =====================================================================
-# CUSTOM MIC RECORDER COMPONENT (st.audio_input se zyada reliable —
-# permission errors aur live level meter dikhata hai)
-# =====================================================================
-MIC_COMPONENT_OK = True
-_MIC_ERR = ""
-try:
-    _mic_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mic_recorder")
-    if not os.path.isdir(_mic_path):
-        raise FileNotFoundError("mic_recorder folder repo mein nahi mila")
-    _mic_recorder = components.declare_component("cardio_mic_recorder", path=_mic_path)
-except Exception as _exc:
-    MIC_COMPONENT_OK = False
-    _mic_recorder = None
-    _MIC_ERR = str(_exc)
 
 # =====================================================================
 # CUSTOM CSS
@@ -113,9 +95,6 @@ html, body, .stApp {
 .disclaimer { background: rgba(214,158,46,0.08); border: 1px solid rgba(214,158,46,0.25); border-radius: 10px; padding: 0.9rem 1.2rem; font-size: 0.82rem; color: #b7791f; line-height: 1.55; margin-top: 1rem; }
 
 .live-info-box { background: rgba(229,62,62,0.07); border: 1px solid rgba(229,62,62,0.25); border-radius: 12px; padding: 1rem 1.4rem; font-size: 0.88rem; color: #fc8181; line-height: 1.6; margin: 0.8rem 0 1.2rem; }
-
-.tab-selector { display: flex; gap: 0.6rem; margin-bottom: 1.2rem; }
-.stRadio > div { flex-direction: row !important; gap: 1rem; }
 
 .stButton > button { background: linear-gradient(135deg, #e53e3e, #c53030) !important; color: #fff !important; border: none !important; border-radius: 10px !important; padding: 0.65rem 2rem !important; font-weight: 700 !important; font-size: 0.95rem !important; width: 100% !important; letter-spacing: 0.02em !important; }
 .stButton > button:hover { background: linear-gradient(135deg, #fc8181, #e53e3e) !important; }
@@ -169,7 +148,6 @@ def load_ai_model():
 
 
 def _sniff_suffix(data: bytes, original_name: str = "") -> str:
-    """Magic bytes se format detect karta hai; fail ho to original filename extension use karta hai."""
     try:
         if len(data) >= 12:
             if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
@@ -197,8 +175,6 @@ def _sniff_suffix(data: bytes, original_name: str = "") -> str:
 
 
 def _is_text_like(data: bytes, sample: int = 240) -> bool:
-    """Agar file ke andar zyadatar printable ASCII text hai to ye audio NAHI ho sakti
-    (Git LFS pointer / HTML error page / corrupt download)."""
     chunk = data[:sample]
     if not chunk:
         return False
@@ -207,9 +183,8 @@ def _is_text_like(data: bytes, sample: int = 240) -> bool:
 
 
 def _decode_with_av(tmp_path: str, target_sr: int = 22050):
-    """PyAV decoder with safe flush handling (no manual resample(None) crash)."""
     if av is None:
-        raise ImportError("PyAV (av) installed nahi hai. requirements.txt mein `av` add karein.")
+        raise ImportError("PyAV (av) installed nahi hai.")
     container = av.open(tmp_path)
     chunks = []
     try:
@@ -248,10 +223,9 @@ def _decode_with_av(tmp_path: str, target_sr: int = 22050):
 
 
 def _decode_with_ffmpeg(tmp_path: str, target_sr: int = 22050):
-    """ffmpeg CLI se raw float32 PCM decode karta hai (agar ffmpeg installed ho)."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
-        raise RuntimeError("ffmpeg binary nahi mili (packages.txt mein `ffmpeg` add karein).")
+        raise RuntimeError("ffmpeg binary nahi mili.")
 
     cmd = [
         ffmpeg_bin,
@@ -273,14 +247,6 @@ def _decode_with_ffmpeg(tmp_path: str, target_sr: int = 22050):
 
 
 def load_audio_signal(audio_bytes: bytes, original_name: str = ""):
-    """
-    4-layer robust decoder:
-    0) File sanity check — 240B jaisi corrupt/Git LFS pointer/text file pakarta hai
-    1) librosa.load (soundfile -> audioread)
-    2) PyAV (fixed flush)
-    3) ffmpeg subprocess
-    4) scipy wavfile (WAV only)
-    """
     tmp_path = None
     try:
         file_size = len(audio_bytes)
@@ -289,10 +255,9 @@ def load_audio_signal(audio_bytes: bytes, original_name: str = ""):
             return None, None
 
         if file_size > 200 * 1024 * 1024:
-            st.error("❌ File 200MB se bari hai. Chhoti file use karein.")
+            st.error("❌ File 200MB se bari hai.")
             return None, None
 
-        # Git LFS pointer / corrupt chhoti file ki PAKKI detection
         if file_size < 2000:
             preview = audio_bytes[:240].decode("utf-8", errors="ignore").lower()
             if "git-lfs" in preview or "version https://git-lfs" in preview or _is_text_like(audio_bytes):
@@ -314,27 +279,23 @@ def load_audio_signal(audio_bytes: bytes, original_name: str = ""):
         errors = []
         y, sr = None, None
 
-        # 1) librosa
         try:
             y, sr = librosa.load(tmp_path, sr=22050, mono=True)
         except Exception as e1:
             errors.append(f"librosa[{type(e1).__name__}]: {e1}")
 
-        # 2) PyAV
         if y is None or len(y) == 0:
             try:
                 y, sr = _decode_with_av(tmp_path, 22050)
             except Exception as e2:
                 errors.append(f"pyav[{type(e2).__name__}]: {e2}")
 
-        # 3) ffmpeg CLI
         if y is None or len(y) == 0:
             try:
                 y, sr = _decode_with_ffmpeg(tmp_path, 22050)
             except Exception as e3:
                 errors.append(f"ffmpeg[{type(e3).__name__}]: {e3}")
 
-        # 4) scipy WAV fallback
         if (y is None or len(y) == 0) and suffix == ".wav":
             try:
                 sr_raw, data = wavfile.read(tmp_path)
@@ -462,7 +423,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     pdf.set_auto_page_break(auto=False)
     pdf.add_page()
 
-    # 1. HEADER
     pdf.set_fill_color(*DARK)
     pdf.rect(0, 0, 210, 25, 'F')
     pdf.set_fill_color(*RED)
@@ -502,7 +462,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     pdf.cell(62, 3, safe_txt(report_id), ln=0)
     pdf.set_y(27)
 
-    # 2. PATIENT INFORMATION CARD
     cy = pdf.get_y()
     pdf.set_fill_color(*LIGHT)
     pdf.set_draw_color(*BORDER)
@@ -539,7 +498,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
             pdf.line(10 + (i+1)*col_w, cy+5.5, 10 + (i+1)*col_w, cy+17)
     pdf.set_y(cy + 20)
 
-    # 3. AI DIAGNOSIS RESULT BANNER
     pdf.ln(1)
     dy = pdf.get_y()
     banner_h = 18
@@ -583,7 +541,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     pdf.cell(35, 5, safe_txt(f"{confidence:.1f}%"), ln=0)
     pdf.set_y(dy + banner_h + 2)
 
-    # 4. CONFIDENCE PROGRESS BAR
     pdf.set_x(10)
     pdf.set_font("Arial", 'B', 5)
     pdf.set_text_color(*SLATE)
@@ -598,7 +555,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     pdf.rect(10, by2, bar_fill_w, 4, 'F')
     pdf.set_y(by2 + 5)
 
-    # 5. CLASS PROBABILITY TABLE
     pdf.ln(0.5)
     tb_y = pdf.get_y()
     pdf.set_fill_color(*DARK)
@@ -684,7 +640,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
         tb_y += row_h
     pdf.set_y(tb_y + 2)
 
-    # 6. TWO-COLUMN CLINICAL CARDS
     pdf.ln(0.5)
     cl_y   = pdf.get_y()
     card_h = 22
@@ -711,7 +666,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
         pdf.multi_cell(86, 3, safe_txt(body))
     pdf.set_y(cl_y + card_h + 1.5)
 
-    # 7. SIGNAL VISUALIZATION
     if img_path and os.path.exists(img_path):
         try:
             from PIL import Image as PILImage
@@ -752,7 +706,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
         except Exception:
             pass
 
-    # 8. MEDICAL DISCLAIMER
     dsc_y = 260
     pdf.set_fill_color(255, 251, 235)
     pdf.set_draw_color(217, 166, 28)
@@ -773,7 +726,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
         "cardiologist before any clinical decision is made."
     ))
 
-    # 9. FOOTER BAR
     footer_y = 280
     pdf.set_fill_color(*DARK)
     pdf.rect(0, footer_y, 210, 10, 'F')
@@ -1057,16 +1009,16 @@ Total params: 88,900
             if y_full is not None and len(y_full) >= sr_full * 0.5:
                 run_analysis_ui(y_full, sr_full, uploaded_file.name, "upload", model)
 
-    # MODE 2 — LIVE RECORDING (custom component + fallback)
+    # MODE 2 — LIVE RECORDING
     else:
         st.subheader("🎙️ Live Heartbeat Recording")
         st.markdown("""
         <div class="live-info-box">
             <strong>How to record:</strong><br>
-            1. Neeche <strong>🎙️ Start Recording</strong> dabayein.<br>
-            2. Browser permission popup mein <strong>Allow</strong> dabayein.<br>
-            3. 10–15 second record karein — green level bar hilna chahiye.<br>
-            4. <strong>⏹ Stop</strong> dabayein, phir analysis apne aap shuru hoga.
+            1. Neeche mic icon par click karein.<br>
+            2. Browser popup mein <strong>Allow</strong> dabayein.<br>
+            3. 10–15 second record karein.<br>
+            4. <strong>Stop</strong> dabayein, phir "Use This Recording" click karein.
         </div>
         """, unsafe_allow_html=True)
         st.warning("Research and education only. A computer microphone cannot replace a clinical stethoscope.")
@@ -1083,70 +1035,44 @@ Total params: 88,900
 
         st.button("🔄 Record Again / Reset", key="reset_live_button", on_click=reset_live)
 
-        # ---------- PRIMARY: custom mic component ----------
-        rec_b64 = None
-        if MIC_COMPONENT_OK:
-            try:
-                rec_b64 = _mic_recorder(key=f"mic_{live_key_ver}")
-            except Exception as e:
-                st.error(f"Mic component error: {type(e).__name__}: {e}")
-        else:
-            st.error(
-                f"⚠️ Custom mic component load nahi hua ({_MIC_ERR}). "
-                "Repo mein `mic_recorder/index.html` file commit honi chahiye. "
-                "Tab tak neeche wala fallback widget use karein."
-            )
-
-        raw = None
-        if rec_b64:
-            try:
-                raw = base64.b64decode(rec_b64)
-            except Exception:
-                raw = None
-
-        # ---------- FALLBACK: built-in st.audio_input ----------
-        if raw is None:
-            with st.expander("🛟 Fallback: Streamlit ka built-in recording widget"):
-                if hasattr(st, "audio_input"):
-                    recording = st.audio_input("Record audio (fallback)", key=f"live_capture_{live_key_ver}")
-                    if recording is not None:
-                        raw = recording.getvalue()
+        # Use st.audio_input (Streamlit's official widget)
+        if hasattr(st, "audio_input"):
+            recording = st.audio_input("Record audio", key=f"live_capture_{live_key_ver}")
+            
+            if recording is not None:
+                raw = recording.getvalue()
+                
+                if len(raw) < 1000:
+                    st.warning("⚠️ Recording khaali/nahi hui — mic permission check karein aur kam az kam 2–3 second record karein.")
                 else:
-                    st.error("`st.audio_input` is available nahi. `streamlit>=1.41.0` karein.")
+                    source_id = hashlib.sha256(raw).hexdigest()
+                    if st.session_state.get("live_source_id") != source_id:
+                        for key in list(st.session_state.keys()):
+                            if key.endswith("_live"):
+                                del st.session_state[key]
+                        y_live, sr_live = load_audio_signal(raw, "live.webm")
+                        if y_live is None or sr_live is None:
+                            st.error("Recorded audio decode nahi ho saki. Dobara record karein.")
+                        else:
+                            st.session_state["live_audio"] = y_live
+                            st.session_state["live_sr"] = sr_live
+                            st.session_state["live_source_id"] = source_id
+                            st.session_state["live_analysis_ready"] = False
 
-        # ---------- Common processing ----------
-        if raw:
-            if len(raw) < 1000:
-                st.warning("⚠️ Recording khaali/nahi hui — mic permission check karein aur kam az kam 2–3 second record karein.")
-            else:
-                source_id = hashlib.sha256(raw).hexdigest()
-                if st.session_state.get("live_source_id") != source_id:
-                    for key in list(st.session_state.keys()):
-                        if key.endswith("_live"):
-                            del st.session_state[key]
-                    y_live, sr_live = load_audio_signal(raw, "live.webm")
-                    if y_live is None or sr_live is None:
-                        st.error("Recorded audio decode nahi ho saki. Dobara record karein.")
-                    else:
-                        st.session_state["live_audio"] = y_live
-                        st.session_state["live_sr"] = sr_live
-                        st.session_state["live_source_id"] = source_id
-                        st.session_state["live_analysis_ready"] = False
-
-                y_live = st.session_state.get("live_audio")
-                sr_live = st.session_state.get("live_sr")
-                if y_live is not None and sr_live:
-                    duration = len(y_live) / sr_live
-                    if duration < 0.5:
-                        st.error("Recording is too short. Please record at least 0.5 seconds.")
-                    else:
-                        st.success(f"✅ Recording captured: {duration:.1f} seconds")
-                        if st.button("Use This Recording & Analyze", key="use_live"):
-                            st.session_state["live_analysis_ready"] = True
-                        if st.session_state.get("live_analysis_ready", False):
-                            run_analysis_ui(y_live, sr_live, "Live Microphone Recording", "live", model)
+                    y_live = st.session_state.get("live_audio")
+                    sr_live = st.session_state.get("live_sr")
+                    if y_live is not None and sr_live:
+                        duration = len(y_live) / sr_live
+                        if duration < 0.5:
+                            st.error("Recording is too short. Please record at least 0.5 seconds.")
+                        else:
+                            st.success(f"✅ Recording captured: {duration:.1f} seconds")
+                            if st.button("Use This Recording & Analyze", key="use_live"):
+                                st.session_state["live_analysis_ready"] = True
+                            if st.session_state.get("live_analysis_ready", False):
+                                run_analysis_ui(y_live, sr_live, "Live Microphone Recording", "live", model)
         else:
-            st.info("Upar wale box mein 🎙️ Start Recording dabayein → popup mein **Allow** karein → 10–15 second record karein → ⏹ Stop. Agar error dikhe to us message ka screenshot bhejein.")
+            st.error("`st.audio_input` is available nahi. `streamlit>=1.41.0` karein.")
 
 
 # Start the Streamlit application
