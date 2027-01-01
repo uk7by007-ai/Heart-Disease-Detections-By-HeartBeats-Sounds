@@ -15,6 +15,12 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 
+# PyAV for robust MP3 / WebM / M4A decoding fallback
+try:
+    import av
+except ImportError:
+    av = None
+
 # FPDF for Report Generation
 try:
     from fpdf import FPDF
@@ -143,7 +149,7 @@ def load_ai_model():
 
 
 def _sniff_suffix(data: bytes) -> str:
-    """Detect audio file format from magic bytes so temporary file has right extension."""
+    """Magic bytes se file format detect karta hai taake temp file ka extension sahi ho."""
     try:
         if len(data) < 12:
             return ".audio"
@@ -156,7 +162,9 @@ def _sniff_suffix(data: bytes) -> str:
         if data[:4] == b"OggS":
             return ".ogg"
         if data[:4] == b"\x1a\x45\xdf\xa3":
-            return ".webm"   # typical browser audio_input output
+            return ".webm"   # Browser st.audio_input often outputs WebM/Opus
+        if data[4:8] == b"ftyp":
+            return ".m4a"
         if data[:4] == b"FORM":
             return ".aiff"
         return ".audio"
@@ -164,12 +172,39 @@ def _sniff_suffix(data: bytes) -> str:
         return ".audio"
 
 
+def _decode_with_av(tmp_path: str, target_sr: int = 22050):
+    """PyAV se MP3, WebM/Opus, M4A, OGG, WAV ko mono 22050 Hz float32 mein decode karta hai."""
+    if av is None:
+        raise ImportError("PyAV (av) installed nahi hai. requirements.txt mein `av` add karein.")
+    container = av.open(tmp_path)
+    try:
+        if not container.streams.audio:
+            raise ValueError("File mein koi audio stream nahi mili.")
+        audio_stream = container.streams.audio[0]
+        resampler = av.AudioResampler(format="fltp", layout="mono", rate=target_sr)
+        chunks = []
+        for frame in container.decode(audio_stream):
+            for out_frame in resampler.resample(frame):
+                chunks.append(out_frame.to_ndarray().reshape(-1))
+        # Flush resampler
+        for out_frame in resampler.resample(None):
+            chunks.append(out_frame.to_ndarray().reshape(-1))
+    finally:
+        container.close()
+
+    if not chunks:
+        raise ValueError("Decoded audio empty hai.")
+    y = np.concatenate(chunks).astype(np.float32)
+    return y, target_sr
+
+
 def load_audio_signal(audio_bytes: bytes):
     """
-    Robust audio loader with dual backend fallback.
-    - soundfile backend (native libsndfile — supports WAV, FLAC, OGG, and MP3 if libsndfile >= 1.1)
-    - audioread backend (uses ffmpeg — supports MP3, WebM/Opus from browser, M4A etc.)
-    Errors from BOTH backends are surfaced so you can see the real cause.
+    Robust loader:
+    1) Magic bytes se sahi extension deta hai (.wav / .mp3 / .webm / .ogg / .flac / .m4a)
+    2) Pehle librosa.load try karta hai
+    3) Fail hone par PyAV (av) se decode karta hai
+    4) Dono fail hon to asli error dikhata hai
     """
     tmp_path = None
     try:
@@ -178,29 +213,42 @@ def load_audio_signal(audio_bytes: bytes):
             tmp_file.write(audio_bytes)
             tmp_path = tmp_file.name
 
-        y, sr = None, None
         errors = []
+        y, sr = None, None
 
-        # Backend 1: soundfile (native, fast)
+        # Attempt 1: librosa (soundfile / audioread)
         try:
-            y, sr = librosa.load(tmp_path, sr=22050, mono=True, backend="soundfile")
+            y, sr = librosa.load(tmp_path, sr=22050, mono=True)
         except Exception as e1:
-            errors.append(f"soundfile[{type(e1).__name__}]: {e1}")
-            y, sr = None, None
+            errors.append(f"librosa[{type(e1).__name__}]: {e1}")
 
-        # Backend 2: audioread (needs ffmpeg installed on server)
-        if y is None:
+        # Attempt 2: PyAV fallback
+        if y is None or len(y) == 0:
             try:
-                y, sr = librosa.load(tmp_path, sr=22050, mono=True, backend="audioread")
+                y, sr = _decode_with_av(tmp_path, 22050)
             except Exception as e2:
-                errors.append(f"audioread[{type(e2).__name__}]: {e2}")
+                errors.append(f"pyav[{type(e2).__name__}]: {e2}")
 
-        if y is None:
-            st.error(
-                "❌ Audio decode fail ho gaya. Detail: "
-                + " | ".join(errors)
-                + " — Agar MP3 ya live recording hai to `packages.txt` mein `ffmpeg` hona zaroori hai."
-            )
+        # Attempt 3: scipy wavfile (sirf WAV ke liye last resort)
+        if (y is None or len(y) == 0) and suffix == ".wav":
+            try:
+                sr_raw, data = wavfile.read(tmp_path)
+                data = data.astype(np.float32)
+                if data.ndim > 1:
+                    data = data.mean(axis=1)
+                if np.issubdtype(data.dtype, np.integer) or np.max(np.abs(data)) > 1.0:
+                    max_val = float(np.max(np.abs(data))) or 1.0
+                    if max_val > 32768:
+                        data = data / 2147483648.0
+                    elif max_val > 1.0:
+                        data = data / 32768.0
+                y = data
+                sr = sr_raw
+            except Exception as e3:
+                errors.append(f"scipy[{type(e3).__name__}]: {e3}")
+
+        if y is None or len(y) == 0:
+            st.error("❌ Audio decode fail ho gaya: " + " | ".join(errors))
             return None, None
 
         if not np.isfinite(y).all():
@@ -249,7 +297,8 @@ def plot_analysis(y: np.ndarray, sr: int, view_option: str, accent: str = "#e53e
         ax_w.set_ylabel("Amplitude", color="#4a5568", fontsize=8, labelpad=6)
         ax_w.tick_params(colors="#4a5568", labelsize=7)
         ax_w.set_xlim(times[0], times[-1])
-        for spine in ax_w.spines.values(): spine.set_edgecolor("#1a202c")
+        for spine in ax_w.spines.values():
+            spine.set_edgecolor("#1a202c")
         ax_w.text(0.01, 0.88, "TEMPORAL WAVEFORM", transform=ax_w.transAxes, fontsize=6.5, color="#4a5568", fontweight="bold")
 
     if view_option in ["Spectrogram View (Frequency Domain)", "Both (Recommended)"]:
@@ -260,14 +309,14 @@ def plot_analysis(y: np.ndarray, sr: int, view_option: str, accent: str = "#e53e
         ax_s.set_ylabel("Frequency (Hz)", color="#4a5568", fontsize=8, labelpad=6)
         ax_s.set_xlabel("Time (s)", color="#4a5568", fontsize=8, labelpad=4)
         ax_s.tick_params(colors="#4a5568", labelsize=7)
-        for spine in ax_s.spines.values(): spine.set_edgecolor("#1a202c")
+        for spine in ax_s.spines.values():
+            spine.set_edgecolor("#1a202c")
         ax_s.text(0.01, 0.88, "SPECTRAL REPRESENTATION", transform=ax_s.transAxes, fontsize=6.5, color="#4a5568", fontweight="bold")
         fig.colorbar(img, ax=ax_s, format="%+2.0f dB", pad=0.01).ax.tick_params(colors="#4a5568", labelsize=6)
 
     plt.tight_layout(pad=1.5)
     if save_img_path:
         fig.savefig(save_img_path, facecolor="#0d1117", bbox_inches="tight", dpi=120)
-    plt.close(fig)
     return fig
 
 
@@ -275,7 +324,8 @@ def plot_analysis(y: np.ndarray, sr: int, view_option: str, accent: str = "#e53e
 # PDF REPORT GENERATOR — FIXED: Single page, proper image sizing
 # =====================================================================
 def generate_pdf_report(patient_name, file_name, duration, prediction, confidence, info, img_path, probs, view_option):
-    if FPDF is None: return None
+    if FPDF is None:
+        return None
 
     def safe_txt(text):
         return str(text).encode('latin-1', 'ignore').decode('latin-1')
@@ -399,11 +449,11 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     pdf.set_fill_color(ar, ag, ab)
     pdf.rect(10, dy, 190, banner_h, 'F')
 
-    panel_dark = (max(ar-60,0), max(ag-60,0), max(ab-60,0))
+    panel_dark = (max(ar-60, 0), max(ag-60, 0), max(ab-60, 0))
     pdf.set_fill_color(*panel_dark)
     pdf.rect(125, dy, 75, banner_h, 'F')
 
-    pdf.set_fill_color(min(ar+40,255), min(ag+40,255), min(ab+40,255))
+    pdf.set_fill_color(min(ar+40, 255), min(ag+40, 255), min(ab+40, 255))
     pdf.rect(10, dy, 190, 1.5, 'F')
 
     pdf.set_xy(14, dy + 3)
@@ -448,7 +498,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     pdf.set_y(dy + banner_h + 2)
 
     # 4. CONFIDENCE PROGRESS BAR
-    by = pdf.get_y()
     pdf.set_x(10)
     pdf.set_font("Arial", 'B', 5)
     pdf.set_text_color(*SLATE)
@@ -492,7 +541,7 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     hx = 10
     pdf.set_fill_color(30, 41, 59)
     pdf.rect(10, tb_y, 190, row_h, 'F')
-    for j, (lbl, cw) in enumerate(zip(col_labels, col_ws)):
+    for lbl, cw in zip(col_labels, col_ws):
         pdf.set_xy(hx + 2, tb_y + 1.5)
         pdf.set_font("Arial", 'B', 4.5)
         pdf.set_text_color(*WHITE)
@@ -509,7 +558,7 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
         pdf.rect(10, tb_y, 190, row_h, 'FD')
 
         if cls == prediction:
-            pdf.set_fill_color(min(ar,255), min(ag,255), min(ab,255))
+            pdf.set_fill_color(min(ar, 255), min(ag, 255), min(ab, 255))
             pdf.set_draw_color(ar, ag, ab)
             pdf.rect(10, tb_y, 190, row_h, 'FD')
             txt_color = WHITE
@@ -578,7 +627,7 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
         pdf.rect(cx, cl_y, 92, card_h, 'FD')
         pdf.set_fill_color(ar, ag, ab)
         pdf.rect(cx, cl_y, 92, 5, 'F')
-        pdf.set_fill_color(max(ar-40,0), max(ag-40,0), max(ab-40,0))
+        pdf.set_fill_color(max(ar-40, 0), max(ag-40, 0), max(ab-40, 0))
         pdf.rect(cx, cl_y, 2.5, 5, 'F')
         pdf.set_xy(cx + 4, cl_y + 1)
         pdf.set_font("Arial", 'B', 4.5)
@@ -709,9 +758,11 @@ def run_analysis_ui(y_signal, sr, source_name, source_label, model):
         st.session_state.pop(f"pred_done_{source_label}", None)
         st.session_state.pop(f"pdf_bytes_{source_label}", None)
         st.session_state[range_key] = (start_time, end_time)
+
     if len(y_work) < sr * 0.5:
         st.warning("Please select at least 0.5 seconds of audio.")
         return
+
     duration_used = end_time - start_time
 
     trimmed_io = io.BytesIO()
@@ -721,7 +772,7 @@ def run_analysis_ui(y_signal, sr, source_name, source_label, model):
 
     st.markdown('<hr class="divider">', unsafe_allow_html=True)
     st.markdown('<div class="section-label">Step 02 — Signal Analysis</div>', unsafe_allow_html=True)
-    st.subheader(" Interactive Visualizations")
+    st.subheader("Interactive Visualizations")
 
     visual_option = st.radio(
         "Select Visualization Type:",
@@ -855,7 +906,7 @@ def run_analysis_ui(y_signal, sr, source_name, source_label, model):
 
         st.markdown("""
         <div class="disclaimer">
-            ️  <strong>Medical Disclaimer:</strong> This tool is for research and educational purposes only.
+            ⚠️ <strong>Medical Disclaimer:</strong> This tool is for research and educational purposes only.
             Please consult a licensed cardiologist for any medical diagnosis. AI results do not constitute a final medical opinion.
         </div>
         """, unsafe_allow_html=True)
@@ -870,7 +921,7 @@ def main():
     model = load_ai_model()
 
     if menu == "Model Insights / Analytics":
-        st.title(" Model Insights & Performance Analytics")
+        st.title("Model Insights & Performance Analytics")
         st.markdown('<hr class="divider">', unsafe_allow_html=True)
         st.subheader("Training Architecture Parameters")
         st.code("""
@@ -940,9 +991,7 @@ Total params: 88,900
             if y_full is not None and len(y_full) >= sr_full * 0.5:
                 run_analysis_ui(y_full, sr_full, uploaded_file.name, "upload", model)
 
-# ══════════════════════════════════════════════════════════════════════════
     # MODE 2 — LIVE RECORDING
-    # ══════════════════════════════════════════════════════════════════════════
     else:
         st.subheader("🎙️ Live Heartbeat Recording")
         st.markdown("""
