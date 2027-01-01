@@ -1,10 +1,12 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import numpy as np
 import librosa
 import librosa.display
 import io
 import os
 import uuid
+import base64
 import hashlib
 import tempfile
 import subprocess
@@ -46,6 +48,22 @@ st.set_page_config(
 
 os.makedirs("recordings", exist_ok=True)
 os.makedirs("reports", exist_ok=True)
+
+# =====================================================================
+# CUSTOM MIC RECORDER COMPONENT (st.audio_input se zyada reliable —
+# permission errors aur live level meter dikhata hai)
+# =====================================================================
+MIC_COMPONENT_OK = True
+_MIC_ERR = ""
+try:
+    _mic_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mic_recorder")
+    if not os.path.isdir(_mic_path):
+        raise FileNotFoundError("mic_recorder folder repo mein nahi mila")
+    _mic_recorder = components.declare_component("cardio_mic_recorder", path=_mic_path)
+except Exception as _exc:
+    MIC_COMPONENT_OK = False
+    _mic_recorder = None
+    _MIC_ERR = str(_exc)
 
 # =====================================================================
 # CUSTOM CSS
@@ -274,7 +292,7 @@ def load_audio_signal(audio_bytes: bytes, original_name: str = ""):
             st.error("❌ File 200MB se bari hai. Chhoti file use karein.")
             return None, None
 
-        # ---------- NEW: Git LFS pointer / corrupt chhoti file ka PAKKI detection ----------
+        # Git LFS pointer / corrupt chhoti file ki PAKKI detection
         if file_size < 2000:
             preview = audio_bytes[:240].decode("utf-8", errors="ignore").lower()
             if "git-lfs" in preview or "version https://git-lfs" in preview or _is_text_like(audio_bytes):
@@ -1039,80 +1057,96 @@ Total params: 88,900
             if y_full is not None and len(y_full) >= sr_full * 0.5:
                 run_analysis_ui(y_full, sr_full, uploaded_file.name, "upload", model)
 
-    # MODE 2 — LIVE RECORDING
+    # MODE 2 — LIVE RECORDING (custom component + fallback)
     else:
         st.subheader("🎙️ Live Heartbeat Recording")
         st.markdown("""
         <div class="live-info-box">
             <strong>How to record:</strong><br>
-            1. Click the microphone button and allow microphone access.<br>
-            2. Record approximately 10–15 seconds of audio.<br>
-            3. Click Stop, listen to the recording, then click Use This Recording.<br>
-            4. Use Record Again to discard the recording and start over.
+            1. Neeche <strong>🎙️ Start Recording</strong> dabayein.<br>
+            2. Browser permission popup mein <strong>Allow</strong> dabayein.<br>
+            3. 10–15 second record karein — green level bar hilna chahiye.<br>
+            4. <strong>⏹ Stop</strong> dabayein, phir analysis apne aap shuru hoga.
         </div>
         """, unsafe_allow_html=True)
         st.warning("Research and education only. A computer microphone cannot replace a clinical stethoscope.")
-
-        with st.expander("🎤 Recording start nahi ho rahi? Ye 5 steps karein"):
-            st.markdown("""
-            1. **Browser permission:** Address bar mein 🔒 (lock) icon → Microphone → **Allow**. Pehle Block kiya tha to wahan se hata kar page **reload** karein.
-            2. **Windows mic ON:** `Settings → Privacy & security → Microphone` → "Microphone access" aur "Let apps access your microphone" **ON** karein, aur Chrome/Edge ki listing bhi ON karein.
-            3. **Windows input device:** `Settings → System → Sound → Input` → sahi mic select karein aur bol kar test bar hilte dekhein.
-            4. **Doosre apps band karein** jo mic use kar rahe hain (Zoom, Teams, Discord, Recorder).
-            5. **Chrome ya Edge** latest version use karein (Brave/Safari mein mic widgets ke issues report hain).
-            """)
 
         live_key_ver = st.session_state.get("live_key_ver", 0)
 
         def reset_live():
             for key in list(st.session_state.keys()):
-                if (key.startswith("live_capture")
+                if (key.startswith("live_capture") or key.startswith("mic_")
                         or key in ("live_audio", "live_sr", "live_analysis_ready", "live_source_id")
                         or key.endswith("_live")):
                     del st.session_state[key]
             st.session_state["live_key_ver"] = st.session_state.get("live_key_ver", 0) + 1
 
-        st.button("🔄 Record Again", key="reset_live_button", on_click=reset_live)
+        st.button("🔄 Record Again / Reset", key="reset_live_button", on_click=reset_live)
 
-        if not hasattr(st, "audio_input"):
-            st.error("Aapke Streamlit version mein `st.audio_input` available nahi hai. `requirements.txt` mein `streamlit>=1.41.0` update karein (ye widget 1.40.0 se aaya hai).")
+        # ---------- PRIMARY: custom mic component ----------
+        rec_b64 = None
+        if MIC_COMPONENT_OK:
+            try:
+                rec_b64 = _mic_recorder(key=f"mic_{live_key_ver}")
+            except Exception as e:
+                st.error(f"Mic component error: {type(e).__name__}: {e}")
         else:
-            recording = st.audio_input(
-                "Record audio",
-                key=f"live_capture_{live_key_ver}",
+            st.error(
+                f"⚠️ Custom mic component load nahi hua ({_MIC_ERR}). "
+                "Repo mein `mic_recorder/index.html` file commit honi chahiye. "
+                "Tab tak neeche wala fallback widget use karein."
             )
 
-            if recording is not None:
-                raw = recording.getvalue()
-                if not raw or len(raw) < 1000:
-                    st.warning("⚠️ Recording khaali/nahi hui — mic permission check karein aur kam az kam 2–3 second record karein.")
-                else:
-                    source_id = hashlib.sha256(raw).hexdigest()
-                    if st.session_state.get("live_source_id") != source_id:
-                        for key in list(st.session_state.keys()):
-                            if key.endswith("_live"):
-                                del st.session_state[key]
-                        y_live, sr_live = load_audio_signal(raw, "live.webm")
-                        if y_live is None or sr_live is None:
-                            st.error("Recorded audio decode nahi ho saki. Dobara record karein.")
-                        else:
-                            st.session_state["live_audio"] = y_live
-                            st.session_state["live_sr"] = sr_live
-                            st.session_state["live_source_id"] = source_id
-                            st.session_state["live_analysis_ready"] = False
+        raw = None
+        if rec_b64:
+            try:
+                raw = base64.b64decode(rec_b64)
+            except Exception:
+                raw = None
 
-                    y_live = st.session_state.get("live_audio")
-                    sr_live = st.session_state.get("live_sr")
-                    if y_live is not None and sr_live:
-                        duration = len(y_live) / sr_live
-                        if duration < 0.5:
-                            st.error("Recording is too short. Please record at least 0.5 seconds.")
-                        else:
-                            st.success(f"Recording captured: {duration:.1f} seconds")
-                            if st.button("Use This Recording & Analyze", key="use_live"):
-                                st.session_state["live_analysis_ready"] = True
-                            if st.session_state.get("live_analysis_ready", False):
-                                run_analysis_ui(y_live, sr_live, "Live Microphone Recording", "live", model)
+        # ---------- FALLBACK: built-in st.audio_input ----------
+        if raw is None:
+            with st.expander("🛟 Fallback: Streamlit ka built-in recording widget"):
+                if hasattr(st, "audio_input"):
+                    recording = st.audio_input("Record audio (fallback)", key=f"live_capture_{live_key_ver}")
+                    if recording is not None:
+                        raw = recording.getvalue()
+                else:
+                    st.error("`st.audio_input` is available nahi. `streamlit>=1.41.0` karein.")
+
+        # ---------- Common processing ----------
+        if raw:
+            if len(raw) < 1000:
+                st.warning("⚠️ Recording khaali/nahi hui — mic permission check karein aur kam az kam 2–3 second record karein.")
+            else:
+                source_id = hashlib.sha256(raw).hexdigest()
+                if st.session_state.get("live_source_id") != source_id:
+                    for key in list(st.session_state.keys()):
+                        if key.endswith("_live"):
+                            del st.session_state[key]
+                    y_live, sr_live = load_audio_signal(raw, "live.webm")
+                    if y_live is None or sr_live is None:
+                        st.error("Recorded audio decode nahi ho saki. Dobara record karein.")
+                    else:
+                        st.session_state["live_audio"] = y_live
+                        st.session_state["live_sr"] = sr_live
+                        st.session_state["live_source_id"] = source_id
+                        st.session_state["live_analysis_ready"] = False
+
+                y_live = st.session_state.get("live_audio")
+                sr_live = st.session_state.get("live_sr")
+                if y_live is not None and sr_live:
+                    duration = len(y_live) / sr_live
+                    if duration < 0.5:
+                        st.error("Recording is too short. Please record at least 0.5 seconds.")
+                    else:
+                        st.success(f"✅ Recording captured: {duration:.1f} seconds")
+                        if st.button("Use This Recording & Analyze", key="use_live"):
+                            st.session_state["live_analysis_ready"] = True
+                        if st.session_state.get("live_analysis_ready", False):
+                            run_analysis_ui(y_live, sr_live, "Live Microphone Recording", "live", model)
+        else:
+            st.info("Upar wale box mein 🎙️ Start Recording dabayein → popup mein **Allow** karein → 10–15 second record karein → ⏹ Stop. Agar error dikhe to us message ka screenshot bhejein.")
 
 
 # Start the Streamlit application
