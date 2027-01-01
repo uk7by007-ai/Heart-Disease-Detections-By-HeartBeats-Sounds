@@ -1,3 +1,4 @@
+
 import streamlit as st
 import numpy as np
 import librosa
@@ -941,3 +942,8 @@ Total params: 88,900
                             st.session_state["live_analysis_ready"] = True
                         if st.session_state.get("live_analysis_ready", False):
                             run_analysis_ui(y_live, sr_live, "Live Microphone Recording", "live", model)
+
+
+# Start the Streamlit application
+if __name__ == "__main__":
+    main()
