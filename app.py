@@ -1003,20 +1003,27 @@ Total params: 88,900
             if y_full is not None and len(y_full) >= sr_full * 0.5:
                 run_analysis_ui(y_full, sr_full, uploaded_file.name, "upload", model)
 
-    # MODE 2 — LIVE RECORDING (CLEAN st.audio_input APPROACH)
+        # MODE 2 — LIVE RECORDING (with graceful fallback for Streamlit bug)
     else:
         st.subheader("🎙️ Live Heartbeat Recording")
+
+        # ── Status Banner ──────────────────────────────────────────
         st.markdown("""
-        <div class="live-info-box">
-            <strong>How to record:</strong><br>
-            1. Neeche mic icon par click karein.<br>
-            2. Browser popup mein <strong>Allow</strong> dabayein.<br>
-            3. 10–15 second record karein.<br>
-            4. <strong>Stop</strong> dabayein, phir "Use This Recording" click karein.
+        <div style="background:rgba(246,173,85,0.10); border:1px solid rgba(246,173,85,0.35);
+                    border-radius:12px; padding:1rem 1.4rem; margin:0.8rem 0 1.2rem;
+                    color:#f6ad55; font-size:0.92rem; line-height:1.6;">
+            <strong>⚠️ Live Recording — Temporarily Unavailable</strong><br>
+            We are working on this feature. Due to a known bug in Streamlit Cloud,
+            the live microphone recording is currently not working. Our team is
+            actively fixing it. As soon as the Streamlit bug is resolved, this
+            feature will start working <strong>automatically</strong> — no update
+            needed from your side.<br><br>
+            <strong>In the meantime, please use the <em>Upload Audio File</em> option
+            (record on your phone/computer first, then upload here).</strong>
         </div>
         """, unsafe_allow_html=True)
-        st.warning("Research and education only. A computer microphone cannot replace a clinical stethoscope.")
 
+        # ── Try st.audio_input anyway (auto-activates when bug is fixed) ──
         live_key_ver = st.session_state.get("live_key_ver", 0)
 
         def reset_live():
@@ -1027,55 +1034,58 @@ Total params: 88,900
                     del st.session_state[key]
             st.session_state["live_key_ver"] = st.session_state.get("live_key_ver", 0) + 1
 
-        st.button("🔄 Record Again / Reset", key="reset_live_button", on_click=reset_live)
+        st.button("🔄 Reset Recording", key="reset_live_button", on_click=reset_live)
 
-        # Use st.audio_input (Streamlit's official widget)
+        recording = None
         if hasattr(st, "audio_input"):
-            recording = st.audio_input("Record audio", key=f"live_capture_{live_key_ver}")
-            
-            if recording is not None:
-                raw = recording.getvalue()
-                
-                if len(raw) < 1000:
-                    st.warning("⚠️ Recording khaali/nahi hui — mic permission check karein aur kam az kam 2–3 second record karein.")
-                else:
-                    source_id = hashlib.sha256(raw).hexdigest()
-                    if st.session_state.get("live_source_id") != source_id:
-                        for key in list(st.session_state.keys()):
-                            if key.endswith("_live"):
-                                del st.session_state[key]
-                        y_live, sr_live = load_audio_signal(raw, "live.webm")
-                        if y_live is None or sr_live is None:
-                            st.error("Recorded audio decode nahi ho saki. Dobara record karein.")
-                        else:
-                            st.session_state["live_audio"] = y_live
-                            st.session_state["live_sr"] = sr_live
-                            st.session_state["live_source_id"] = source_id
-                            st.session_state["live_analysis_ready"] = False
+            try:
+                recording = st.audio_input(
+                    "🎤 Record audio (will auto-activate once Streamlit bug is fixed)",
+                    key=f"live_capture_{live_key_ver}"
+                )
+            except Exception:
+                recording = None
 
-                    y_live = st.session_state.get("live_audio")
-                    sr_live = st.session_state.get("live_sr")
-                    if y_live is not None and sr_live:
-                        duration = len(y_live) / sr_live
-                        if duration < 0.5:
-                            st.error("Recording is too short. Please record at least 0.5 seconds.")
-                        else:
-                            st.success(f"✅ Recording captured: {duration:.1f} seconds")
-                            if st.button("Use This Recording & Analyze", key="use_live"):
-                                st.session_state["live_analysis_ready"] = True
-                            if st.session_state.get("live_analysis_ready", False):
-                                run_analysis_ui(y_live, sr_live, "Live Microphone Recording", "live", model)
-        else:
-            st.error("`st.audio_input` is available nahi. `streamlit>=1.41.0` karein.")
+        if recording is not None:
+            raw = recording.getvalue()
+            if len(raw) < 1000:
+                st.warning("⚠️ Recording khaali/nahi hui — mic permission check karein.")
+            else:
+                source_id = hashlib.sha256(raw).hexdigest()
+                if st.session_state.get("live_source_id") != source_id:
+                    for key in list(st.session_state.keys()):
+                        if key.endswith("_live"):
+                            del st.session_state[key]
+                    y_live, sr_live = load_audio_signal(raw, "live.webm")
+                    if y_live is None or sr_live is None:
+                        st.error("Recorded audio decode nahi ho saki.")
+                    else:
+                        st.session_state["live_audio"] = y_live
+                        st.session_state["live_sr"] = sr_live
+                        st.session_state["live_source_id"] = source_id
+                        st.session_state["live_analysis_ready"] = False
 
-        # FALLBACK: File Upload for External Recording
+                y_live = st.session_state.get("live_audio")
+                sr_live = st.session_state.get("live_sr")
+                if y_live is not None and sr_live:
+                    duration = len(y_live) / sr_live
+                    if duration < 0.5:
+                        st.error("Recording too short. Please record at least 0.5 seconds.")
+                    else:
+                        st.success(f"✅ Live recording captured: {duration:.1f} seconds")
+                        if st.button("Use This Recording & Analyze", key="use_live"):
+                            st.session_state["live_analysis_ready"] = True
+                        if st.session_state.get("live_analysis_ready", False):
+                            run_analysis_ui(y_live, sr_live, "Live Microphone Recording", "live", model)
+
+        # ── Fallback: File Upload ──────────────────────────────────
         st.markdown('<hr class="divider">', unsafe_allow_html=True)
-        st.markdown('<div class="section-label">Alternative: External Recording + Upload</div>', unsafe_allow_html=True)
+        st.markdown('<div class="section-label">Alternative: Record on Phone/PC → Upload Here</div>', unsafe_allow_html=True)
         st.info("""
-        💡 **Agar live recording kaam na kare:**
-        1. Apne phone/computer se 10-15 second ka audio record karein (Voice Recorder app se)
-        2. File ko yahan upload karein
-        3. Analysis automatic shuru ho jayega
+        💡 **Quick workaround:**
+        1. Apne phone ka **Voice Recorder** app kholen → 10–15 second record karein
+        2. File ko computer par bhejein (WhatsApp / Email / USB)
+        3. Neeche upload karein → Analysis automatic shuru hoga
         """)
         fallback_file = st.file_uploader(
             "Upload externally recorded audio",
