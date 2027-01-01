@@ -122,7 +122,7 @@ CLASS_INFO = {
         "risk": "High",
     },
     "Extrasystole": {
-        "color": "#f6ad55", "css_banner": "extra", "emoji": "", "short": "Premature Heartbeat",
+        "color": "#f6ad55", "css_banner": "extra", "emoji": "🟠", "short": "Premature Heartbeat",
         "desc": "The model assigned this recording to the Extrasystole training class. This does not confirm an abnormal rhythm.",
         "advice": "If you have symptoms or concerns, seek professional medical advice. This model cannot diagnose rhythm disorders.",
         "risk": "Medium",
@@ -178,6 +178,16 @@ def _sniff_suffix(data: bytes, original_name: str = "") -> str:
     return ".audio"
 
 
+def _is_text_like(data: bytes, sample: int = 240) -> bool:
+    """Agar file ke andar zyadatar printable ASCII text hai to ye audio NAHI ho sakti
+    (Git LFS pointer / HTML error page / corrupt download)."""
+    chunk = data[:sample]
+    if not chunk:
+        return False
+    printable = sum(1 for b in chunk if 32 <= b < 127 or b in (9, 10, 13))
+    return printable / len(chunk) > 0.95
+
+
 def _decode_with_av(tmp_path: str, target_sr: int = 22050):
     """PyAV decoder with safe flush handling (no manual resample(None) crash)."""
     if av is None:
@@ -199,11 +209,9 @@ def _decode_with_av(tmp_path: str, target_sr: int = 22050):
                 for out_frame in out_frames:
                     chunks.append(out_frame.to_ndarray().reshape(-1))
         except Exception as decode_err:
-            # Agar kuch frames mil gaye hain to unhi se kaam chalayenge, warna error aage pass karo
             if not chunks:
                 raise decode_err
 
-        # Safe flush
         try:
             for out_frame in resampler.resample(None):
                 chunks.append(out_frame.to_ndarray().reshape(-1))
@@ -249,7 +257,7 @@ def _decode_with_ffmpeg(tmp_path: str, target_sr: int = 22050):
 def load_audio_signal(audio_bytes: bytes, original_name: str = ""):
     """
     4-layer robust decoder:
-    0) File size sanity check (240B jaisi corrupt/LFS pointer file detect karta hai)
+    0) File sanity check — 240B jaisi corrupt/Git LFS pointer/text file pakarta hai
     1) librosa.load (soundfile -> audioread)
     2) PyAV (fixed flush)
     3) ffmpeg subprocess
@@ -262,13 +270,21 @@ def load_audio_signal(audio_bytes: bytes, original_name: str = ""):
             st.error("❌ File empty hai (0 bytes).")
             return None, None
 
-        # Git LFS pointer ya corrupted chhoti file ka detection
-        if file_size < 500:
-            preview = audio_bytes[:120].decode("utf-8", errors="ignore")
-            if "git-lfs" in preview or "version https://git-lfs" in preview:
+        if file_size > 200 * 1024 * 1024:
+            st.error("❌ File 200MB se bari hai. Chhoti file use karein.")
+            return None, None
+
+        # ---------- NEW: Git LFS pointer / corrupt chhoti file ka PAKKI detection ----------
+        if file_size < 2000:
+            preview = audio_bytes[:240].decode("utf-8", errors="ignore").lower()
+            if "git-lfs" in preview or "version https://git-lfs" in preview or _is_text_like(audio_bytes):
                 st.error(
-                    f"❌ Ye file sirf {file_size} bytes ki hai aur ye **Git LFS pointer** lagti hai, "
-                    "asli audio nahi. GitHub se file ko properly download karein (ya `git lfs pull` karein)."
+                    f"❌ **Ye asli audio file nahi hai!** File ka size sirf **{file_size} bytes** hai aur "
+                    "andar se ye **text** hai — ya to ye **Git LFS pointer** hai ya download **adhuri/corrupt** hai.\n\n"
+                    "**Theek karne ka tareeqa:**\n"
+                    "1. Agar dataset GitHub repo se liya hai: terminal mein `git lfs install` phir `git lfs pull` chalayein\n"
+                    "2. Ya source (Kaggle / PhysioNet) se file dobara download karein\n"
+                    "3. Upload se pehle file ka size check karein — asli heartbeat audio kam se kam kuch **KB/MB** ki hoti hai"
                 )
                 return None, None
 
@@ -396,7 +412,7 @@ def plot_analysis(y: np.ndarray, sr: int, view_option: str, accent: str = "#e53e
 
 
 # =====================================================================
-# PDF REPORT GENERATOR (COMPLETE)
+# PDF REPORT GENERATOR
 # =====================================================================
 def generate_pdf_report(patient_name, file_name, duration, prediction, confidence, info, img_path, probs, view_option):
     if FPDF is None:
@@ -431,31 +447,25 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     # 1. HEADER
     pdf.set_fill_color(*DARK)
     pdf.rect(0, 0, 210, 25, 'F')
-
     pdf.set_fill_color(*RED)
     pdf.rect(0, 0, 210, 1.5, 'F')
     pdf.rect(0, 1.5, 4, 23.5, 'F')
-
     pdf.set_fill_color(20, 28, 42)
     pdf.rect(140, 1.5, 70, 23.5, 'F')
-
     pdf.set_fill_color(*RED)
     pdf.rect(10, 6, 10, 10, 'F')
     pdf.set_xy(10, 7)
     pdf.set_font("Arial", 'B', 10)
     pdf.set_text_color(*WHITE)
     pdf.cell(10, 8, safe_txt("CG"), align='C')
-
     pdf.set_xy(23, 5)
     pdf.set_font("Arial", 'B', 16)
     pdf.set_text_color(*WHITE)
     pdf.cell(80, 7, safe_txt("CardioGuard AI"), ln=0)
-
     pdf.set_xy(23, 13)
     pdf.set_font("Arial", '', 6)
     pdf.set_text_color(148, 163, 184)
     pdf.cell(80, 4, safe_txt("AI-Powered Cardiac Diagnostics Report"), ln=0)
-
     pdf.set_xy(144, 6)
     pdf.set_font("Arial", '', 5)
     pdf.set_text_color(100, 116, 139)
@@ -464,7 +474,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     pdf.set_font("Arial", 'B', 7)
     pdf.set_text_color(*WHITE)
     pdf.cell(62, 4, safe_txt(now_str), ln=0)
-
     pdf.set_xy(144, 16)
     pdf.set_font("Arial", '', 5)
     pdf.set_text_color(100, 116, 139)
@@ -473,7 +482,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     pdf.set_font("Arial", 'B', 6)
     pdf.set_text_color(*RED)
     pdf.cell(62, 3, safe_txt(report_id), ln=0)
-
     pdf.set_y(27)
 
     # 2. PATIENT INFORMATION CARD
@@ -482,12 +490,10 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     pdf.set_draw_color(*BORDER)
     pdf.set_line_width(0.2)
     pdf.rect(10, cy, 190, 18, 'FD')
-
     pdf.set_fill_color(*RED)
     pdf.rect(10, cy, 190, 5, 'F')
     pdf.set_fill_color(180, 30, 30)
     pdf.rect(10, cy, 2.5, 5, 'F')
-
     pdf.set_xy(14, cy + 1)
     pdf.set_font("Arial", 'B', 5)
     pdf.set_text_color(*WHITE)
@@ -513,63 +519,50 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
             pdf.set_draw_color(*BORDER)
             pdf.set_line_width(0.15)
             pdf.line(10 + (i+1)*col_w, cy+5.5, 10 + (i+1)*col_w, cy+17)
-
     pdf.set_y(cy + 20)
 
     # 3. AI DIAGNOSIS RESULT BANNER
     pdf.ln(1)
     dy = pdf.get_y()
     banner_h = 18
-
     pdf.set_fill_color(ar, ag, ab)
     pdf.rect(10, dy, 190, banner_h, 'F')
-
     panel_dark = (max(ar-60, 0), max(ag-60, 0), max(ab-60, 0))
     pdf.set_fill_color(*panel_dark)
     pdf.rect(125, dy, 75, banner_h, 'F')
-
     pdf.set_fill_color(min(ar+40, 255), min(ag+40, 255), min(ab+40, 255))
     pdf.rect(10, dy, 190, 1.5, 'F')
-
     pdf.set_xy(14, dy + 3)
     pdf.set_font("Arial", 'B', 4)
     pdf.set_text_color(*WHITE)
     pdf.cell(100, 2.5, safe_txt("AI DIAGNOSIS RESULT"), ln=0)
-
     pdf.set_xy(14, dy + 6.5)
     pdf.set_font("Arial", 'B', 14)
     pdf.set_text_color(*WHITE)
     pdf.cell(100, 7, safe_txt(prediction), ln=0)
-
     pdf.set_xy(14, dy + 14)
     pdf.set_font("Arial", 'I', 5.5)
     pdf.set_text_color(240, 240, 240)
     pdf.cell(100, 2.5, safe_txt(info['short']), ln=0)
-
     pdf.set_xy(129, dy + 3)
     pdf.set_font("Arial", '', 4)
     pdf.set_text_color(200, 200, 200)
     pdf.cell(35, 2.5, safe_txt("RISK LEVEL"), ln=0)
-
     pdf.set_xy(129, dy + 6.5)
     pdf.set_font("Arial", 'B', 10)
     pdf.set_text_color(*WHITE)
     pdf.cell(35, 5, safe_txt(risk), ln=0)
-
     pdf.set_draw_color(255, 255, 255)
     pdf.set_line_width(0.15)
     pdf.line(166, dy+3, 166, dy+16)
-
     pdf.set_xy(170, dy + 3)
     pdf.set_font("Arial", '', 4)
     pdf.set_text_color(200, 200, 200)
     pdf.cell(35, 2.5, safe_txt("AI CONFIDENCE"), ln=0)
-
     pdf.set_xy(170, dy + 6.5)
     pdf.set_font("Arial", 'B', 10)
     pdf.set_text_color(*WHITE)
     pdf.cell(35, 5, safe_txt(f"{confidence:.1f}%"), ln=0)
-
     pdf.set_y(dy + banner_h + 2)
 
     # 4. CONFIDENCE PROGRESS BAR
@@ -580,7 +573,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     pdf.set_font("Arial", 'B', 8)
     pdf.set_text_color(ar, ag, ab)
     pdf.cell(95, 3, safe_txt(f"{confidence:.1f}%"), ln=1, align='R')
-
     by2 = pdf.get_y()
     pdf.set_fill_color(*BORDER)
     pdf.rect(10, by2, 190, 4, 'F')
@@ -599,12 +591,10 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     pdf.set_font("Arial", 'B', 5)
     pdf.set_text_color(*WHITE)
     pdf.cell(0, 3, safe_txt("CLASS PROBABILITY BREAKDOWN"), ln=0)
-
     tb_y += 6
     col_labels = ["Cardiac Class", "Probability", "Confidence Bar", "Status"]
     col_ws     = [45, 25, 95, 25]
     row_h      = 6
-
     CLASS_PROBS = {cls: probs[i] * 100 for i, cls in enumerate(CLASSES)}
     CLASS_COLORS = {
         "Normal":       (34, 197, 94),
@@ -612,7 +602,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
         "Extrasystole": (234, 179, 8),
         "Artifact":     (96, 165, 250),
     }
-
     hx = 10
     pdf.set_fill_color(30, 41, 59)
     pdf.rect(10, tb_y, 190, row_h, 'F')
@@ -622,7 +611,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
         pdf.set_text_color(*WHITE)
         pdf.cell(cw - 2, 3, safe_txt(lbl), ln=0)
         hx += cw
-
     tb_y += row_h
 
     for ridx, (cls, prob) in enumerate(CLASS_PROBS.items()):
@@ -631,7 +619,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
         pdf.set_draw_color(*BORDER)
         pdf.set_line_width(0.1)
         pdf.rect(10, tb_y, 190, row_h, 'FD')
-
         if cls == prediction:
             pdf.set_fill_color(min(ar, 255), min(ag, 255), min(ab, 255))
             pdf.set_draw_color(ar, ag, ab)
@@ -639,10 +626,8 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
             txt_color = WHITE
         else:
             txt_color = (15, 23, 42)
-
         hx = 10
         cr, cg, cb = CLASS_COLORS[cls]
-
         pdf.set_fill_color(cr, cg, cb)
         pdf.rect(hx + 2, tb_y + 2, 2, 2, 'F')
         pdf.set_xy(hx + 5.5, tb_y + 1.5)
@@ -650,13 +635,11 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
         pdf.set_text_color(*txt_color)
         pdf.cell(col_ws[0] - 5.5, 3, safe_txt(cls), ln=0)
         hx += col_ws[0]
-
         pdf.set_xy(hx + 2, tb_y + 1.5)
         pdf.set_font("Arial", 'B', 6)
         pdf.set_text_color(*txt_color)
         pdf.cell(col_ws[1] - 2, 3, safe_txt(f"{prob:.1f}%"), ln=0)
         hx += col_ws[1]
-
         bar_x  = hx + 2
         bar_bw = col_ws[2] - 6
         bar_bh = 2.5
@@ -667,7 +650,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
         pdf.set_fill_color(cr, cg, cb)
         pdf.rect(bar_x, bar_by, filled, bar_bh, 'F')
         hx += col_ws[2]
-
         pdf.set_xy(hx + 2, tb_y + 1.5)
         if cls == prediction:
             pdf.set_fill_color(*WHITE)
@@ -681,16 +663,13 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
             pdf.set_text_color(*SLATE)
             pdf.set_xy(hx + 2, tb_y + 1.5)
             pdf.cell(16, 2.5, safe_txt("--"), ln=0)
-
         tb_y += row_h
-
     pdf.set_y(tb_y + 2)
 
     # 6. TWO-COLUMN CLINICAL CARDS
     pdf.ln(0.5)
     cl_y   = pdf.get_y()
     card_h = 22
-
     for i, (title, body) in enumerate([
         ("CLINICAL FINDINGS",  info['desc']),
         ("RECOMMENDED ACTION", info['advice']),
@@ -712,7 +691,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
         pdf.set_font("Arial", '', 5.5)
         pdf.set_text_color(51, 65, 85)
         pdf.multi_cell(86, 3, safe_txt(body))
-
     pdf.set_y(cl_y + card_h + 1.5)
 
     # 7. SIGNAL VISUALIZATION
@@ -741,7 +719,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
             pdf.set_text_color(*WHITE)
             pdf.cell(180, 3, safe_txt("SIGNAL VISUALIZATION  —  Temporal Waveform & Spectral Representation"), ln=0)
             pdf.set_y(viz_y + 6)
-
             img_y = pdf.get_y()
             img_w_px, img_h_px = img.size
             aspect_ratio = img_h_px / float(img_w_px)
@@ -750,7 +727,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
             max_img_h = 55 if view_option == "Both (Recommended)" else 28
             if pdf_img_h > max_img_h:
                 pdf_img_h = max_img_h
-
             pdf.set_fill_color(*DARK)
             pdf.rect(10, img_y, 190, pdf_img_h + 1, 'F')
             pdf.image(img_path, x=10, y=img_y + 0.5, w=pdf_img_w, h=pdf_img_h)
@@ -764,15 +740,12 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     pdf.set_draw_color(217, 166, 28)
     pdf.set_line_width(0.3)
     pdf.rect(10, dsc_y, 190, 15, 'FD')
-
     pdf.set_fill_color(217, 166, 28)
     pdf.rect(10, dsc_y, 3, 15, 'F')
-
     pdf.set_xy(16, dsc_y + 2)
     pdf.set_font("Arial", 'B', 5)
     pdf.set_text_color(133, 95, 0)
     pdf.cell(0, 2.5, safe_txt("! MEDICAL DISCLAIMER"), ln=0)
-
     pdf.set_xy(16, dsc_y + 5.5)
     pdf.set_font("Arial", '', 5)
     pdf.set_text_color(107, 78, 0)
@@ -788,7 +761,6 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
     pdf.rect(0, footer_y, 210, 10, 'F')
     pdf.set_fill_color(*RED)
     pdf.rect(0, footer_y, 210, 1.5, 'F')
-
     pdf.set_xy(10, footer_y + 2.5)
     pdf.set_font("Arial", '', 5)
     pdf.set_text_color(100, 116, 139)
@@ -802,7 +774,7 @@ def generate_pdf_report(patient_name, file_name, duration, prediction, confidenc
 
 
 # =====================================================================
-# SHARED ANALYSIS UI (COMPLETE)
+# SHARED ANALYSIS UI
 # =====================================================================
 def run_analysis_ui(y_signal, sr, source_name, source_label, model):
     unique_id = uuid.uuid4().hex[:6]
@@ -1046,6 +1018,7 @@ Total params: 88,900
     # MODE 1 — UPLOAD
     if input_mode == "📁 Upload Audio File":
         st.subheader("🎙️ Upload Heartbeat Recording")
+        st.caption("💡 Tip: Upload se pehle file ka size check karein — 240 bytes wali files Git LFS pointers hoti hain, asli audio nahi. Kam se kam kuch KB/MB wali .wav/.mp3 hi upload karein.")
         uploaded_file = st.file_uploader(
             "Select a WAV or MP3 file",
             type=["wav", "mp3"],
@@ -1080,6 +1053,15 @@ Total params: 88,900
         """, unsafe_allow_html=True)
         st.warning("Research and education only. A computer microphone cannot replace a clinical stethoscope.")
 
+        with st.expander("🎤 Recording start nahi ho rahi? Ye 5 steps karein"):
+            st.markdown("""
+            1. **Browser permission:** Address bar mein 🔒 (lock) icon → Microphone → **Allow**. Pehle Block kiya tha to wahan se hata kar page **reload** karein.
+            2. **Windows mic ON:** `Settings → Privacy & security → Microphone` → "Microphone access" aur "Let apps access your microphone" **ON** karein, aur Chrome/Edge ki listing bhi ON karein.
+            3. **Windows input device:** `Settings → System → Sound → Input` → sahi mic select karein aur bol kar test bar hilte dekhein.
+            4. **Doosre apps band karein** jo mic use kar rahe hain (Zoom, Teams, Discord, Recorder).
+            5. **Chrome ya Edge** latest version use karein (Brave/Safari mein mic widgets ke issues report hain).
+            """)
+
         live_key_ver = st.session_state.get("live_key_ver", 0)
 
         def reset_live():
@@ -1093,7 +1075,7 @@ Total params: 88,900
         st.button("🔄 Record Again", key="reset_live_button", on_click=reset_live)
 
         if not hasattr(st, "audio_input"):
-            st.error("Aapke Streamlit version mein `st.audio_input` available nahi hai. `requirements.txt` mein `streamlit>=1.40.0` update karein.")
+            st.error("Aapke Streamlit version mein `st.audio_input` available nahi hai. `requirements.txt` mein `streamlit>=1.41.0` update karein (ye widget 1.40.0 se aaya hai).")
         else:
             recording = st.audio_input(
                 "Record audio",
@@ -1102,32 +1084,35 @@ Total params: 88,900
 
             if recording is not None:
                 raw = recording.getvalue()
-                source_id = hashlib.sha256(raw).hexdigest()
-                if st.session_state.get("live_source_id") != source_id:
-                    for key in list(st.session_state.keys()):
-                        if key.endswith("_live"):
-                            del st.session_state[key]
-                    y_live, sr_live = load_audio_signal(raw, "live.webm")
-                    if y_live is None or sr_live is None:
-                        st.error("Recorded audio decode nahi ho saki. Dobara record karein.")
-                    else:
-                        st.session_state["live_audio"] = y_live
-                        st.session_state["live_sr"] = sr_live
-                        st.session_state["live_source_id"] = source_id
-                        st.session_state["live_analysis_ready"] = False
+                if not raw or len(raw) < 1000:
+                    st.warning("⚠️ Recording khaali/nahi hui — mic permission check karein aur kam az kam 2–3 second record karein.")
+                else:
+                    source_id = hashlib.sha256(raw).hexdigest()
+                    if st.session_state.get("live_source_id") != source_id:
+                        for key in list(st.session_state.keys()):
+                            if key.endswith("_live"):
+                                del st.session_state[key]
+                        y_live, sr_live = load_audio_signal(raw, "live.webm")
+                        if y_live is None or sr_live is None:
+                            st.error("Recorded audio decode nahi ho saki. Dobara record karein.")
+                        else:
+                            st.session_state["live_audio"] = y_live
+                            st.session_state["live_sr"] = sr_live
+                            st.session_state["live_source_id"] = source_id
+                            st.session_state["live_analysis_ready"] = False
 
-                y_live = st.session_state.get("live_audio")
-                sr_live = st.session_state.get("live_sr")
-                if y_live is not None and sr_live:
-                    duration = len(y_live) / sr_live
-                    if duration < 0.5:
-                        st.error("Recording is too short. Please record at least 0.5 seconds.")
-                    else:
-                        st.success(f"Recording captured: {duration:.1f} seconds")
-                        if st.button("Use This Recording & Analyze", key="use_live"):
-                            st.session_state["live_analysis_ready"] = True
-                        if st.session_state.get("live_analysis_ready", False):
-                            run_analysis_ui(y_live, sr_live, "Live Microphone Recording", "live", model)
+                    y_live = st.session_state.get("live_audio")
+                    sr_live = st.session_state.get("live_sr")
+                    if y_live is not None and sr_live:
+                        duration = len(y_live) / sr_live
+                        if duration < 0.5:
+                            st.error("Recording is too short. Please record at least 0.5 seconds.")
+                        else:
+                            st.success(f"Recording captured: {duration:.1f} seconds")
+                            if st.button("Use This Recording & Analyze", key="use_live"):
+                                st.session_state["live_analysis_ready"] = True
+                            if st.session_state.get("live_analysis_ready", False):
+                                run_analysis_ui(y_live, sr_live, "Live Microphone Recording", "live", model)
 
 
 # Start the Streamlit application
